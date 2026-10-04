@@ -67,6 +67,11 @@ bash scripts/install-local.sh
 printf '\n\033[1mMapping editor, against the installed build\033[0m\n'
 "$PYTHON" scripts/test-mapping-editor.py /Applications/JoyHarness.app
 
+# The build and the DMG staging folder are byte-for-byte what is now in
+# /Applications. Left behind, Spotlight lists each as another "JoyHarness"
+# and there is no telling which one to open. The DMG itself stays.
+rm -rf build/macos-swiftui/JoyHarness.app dist/JoyHarness-dmg
+
 cat <<REPORT
 
 ──────────────────────────────────────────────────────────
