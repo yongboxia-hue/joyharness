@@ -1,10 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// Single place to configure the feedback email recipient before release.
+/// Single place to configure the feedback email recipient.
 enum FeedbackContact {
-    // TODO: Replace with your real feedback email address before running stage-release.sh.
-    static let email = "feedback@example.com"
+    static let email = "yongboxia@icloud.com"
 }
 
 /// Which app this is, and what to do when it is not behaving.
