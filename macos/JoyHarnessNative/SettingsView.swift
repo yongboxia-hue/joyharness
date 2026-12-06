@@ -228,9 +228,28 @@ struct SettingsView: View {
                     .animation(JoyMotion.stateChange, value: state.appearance)
                     .animation(JoyMotion.stateChange, value: state.language)
                 }
+
+                JoySectionHeader(String(localized: "高级"))
+
+                JoyCard {
+                    InfoRow(
+                        symbol: "terminal",
+                        title: String(localized: "自定义脚本"),
+                        detail: String(localized: "编写 AppleScript、Shell 或本机脚本，保存后可在「按键」页绑定到任意按键。"),
+                        trailing: AnyView(
+                            Button(String(localized: "管理脚本")) { state.isShowingScriptManager = true }
+                                .buttonStyle(SecondaryButtonStyle())
+                                .accessibilityIdentifier("manage-scripts-button")
+                        )
+                    )
+                }
             }
             .padding(30)
             .frame(maxWidth: 980, alignment: .leading)
+        }
+        .sheet(isPresented: $state.isShowingScriptManager) {
+            ScriptManagerSheet()
+                .environmentObject(state)
         }
     }
 }

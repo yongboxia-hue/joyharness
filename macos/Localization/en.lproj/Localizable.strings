@@ -8,8 +8,6 @@
 "版本信息，以及出问题时的排查入口。" = "Version, and where to start when something goes wrong.";
 "出问题时" = "When something goes wrong";
 "这是 Preview 版。它的设置只属于自己，不会动到你正式装的那个 JoyHarness。" = "This is the Preview build. Its settings are its own and never touch the JoyHarness you have installed.";
-"基于开源项目 " = "Built on the open-source project ";
-"，MIT 许可。" = ", MIT License.";
 "把 Joy-Con 变成快捷键控制器" = "Turns a Joy-Con into a shortcut controller";
 "版本 %@ Preview" = "Version %@ Preview";
 "版本 %@" = "Version %@";
@@ -346,6 +344,10 @@
 "在当前前台窗口里查找并点击「选择元素 / Select element」按钮。" = "Finds and clicks the Select element button in the frontmost window.";
 "选元素" = "Pick Element";
 "选择元素" = "Select element";
+"当前前台是 JoyHarness 窗口。请绑定到手柄按键后，切到目标应用再按手柄触发。" = "JoyHarness is currently in front. Bind this script to a controller button, switch to your target app, and press it there.";
+"高级" = "Advanced";
+"管理脚本" = "Manage Scripts";
+"编写 AppleScript、Shell 或本机脚本，保存后可在「按键」页绑定到任意按键。" = "Write AppleScript, Shell, or local scripts and bind them to any button on the Buttons page.";
 "打开或切换应用" = "Open or Switch App";
 "一键唤起指定 macOS 应用，把应用名改成你常用的即可。" = "Launches or focuses a macOS app. Replace the app name with yours.";
 "打开应用" = "Open App";
@@ -392,13 +394,4 @@
 "遇到问题或有功能建议，可以通过邮件发给我。" = "Send bug reports or suggestions by email.";
 "邮件反馈" = "Email Feedback";
 "使用反馈" = "Feedback";
-"请在这里写下你遇到的问题或建议：" = "Write your issue or suggestion here:";
-"点击下方按钮可直接用系统邮件撰写；如果平时用网页邮箱，也可以一键复制邮箱地址。" = "Open your default mail app below, or copy the address if you use webmail.";
-"收件邮箱" = "Email Address";
-"已复制" = "Copied";
-"复制邮箱" = "Copy Email";
-"环境信息" = "System Info";
-"复制信息" = "Copy Info";
-"如果是排查异常，可以先在「关于」页点「导出诊断包」，再作为附件一起发来。" = "For bugs, export Diagnostics on the About page and attach the zip file.";
-"打开邮件应用" = "Open Mail App";
-"没有找到可用的系统邮件应用，请点上方「复制邮箱」用你常用的邮箱发送。" = "No mail app found. Click Copy Email above to send from your usual email client.";
+"没有找到默认邮件应用，已把反馈邮箱 %@ 复制到剪贴板。" = "No default mail app found. Copied %@ to your clipboard.";

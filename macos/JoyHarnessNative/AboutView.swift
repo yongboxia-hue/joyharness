@@ -14,7 +14,6 @@ enum FeedbackContact {
 /// the things you reach for when something is wrong.
 struct AboutView: View {
     @EnvironmentObject private var state: AppState
-    @State private var isShowingFeedback = false
 
     var body: some View {
         ScrollView {
@@ -99,7 +98,7 @@ struct AboutView: View {
                             title: String(localized: "发送反馈"),
                             detail: String(localized: "遇到问题或有功能建议，可以通过邮件发给我。"),
                             trailing: AnyView(
-                                Button(String(localized: "邮件反馈")) { isShowingFeedback = true }
+                                Button(String(localized: "邮件反馈")) { openFeedbackEmail() }
                                     .buttonStyle(SecondaryButtonStyle())
                                     .accessibilityIdentifier("send-feedback-button")
                             )
@@ -108,18 +107,6 @@ struct AboutView: View {
                     .animation(JoyMotion.stateChange, value: state.serviceRunning)
                     .animation(JoyMotion.stateChange, value: state.isExportingDiagnostics)
                 }
-
-                // The Python runtime started as VaderCheng's JoyHarness, and its
-                // MIT license asks for the notice to travel with every copy. The
-                // full text ships in Resources/LICENSE; this line is where a
-                // person would look for it.
-                HStack(spacing: 0) {
-                    Text(String(localized: "基于开源项目 ")).foregroundStyle(JoyTheme.detail)
-                    Link("VaderCheng/JoyHarness", destination: URL(string: "https://github.com/VaderCheng/JoyHarness")!)
-                    Text(String(localized: "，MIT 许可。")).foregroundStyle(JoyTheme.detail)
-                }
-                .font(.system(size: 12))
-                .padding(.horizontal, 4)
 
                 if state.buildFlavor == "preview" {
                     Text(String(localized: "这是 Preview 版。它的设置只属于自己，不会动到你正式装的那个 JoyHarness。"))
@@ -131,9 +118,6 @@ struct AboutView: View {
             .padding(30)
             .frame(maxWidth: 980, alignment: .leading)
         }
-        .sheet(isPresented: $isShowingFeedback) {
-            FeedbackSheet(version: rawVersion)
-        }
     }
 
     private var rawVersion: String {
@@ -143,142 +127,38 @@ struct AboutView: View {
     private var versionLabel: String {
         state.buildFlavor == "preview" ? String(localized: "版本 \(rawVersion) Preview") : String(localized: "版本 \(rawVersion)")
     }
-}
 
-private struct FeedbackSheet: View {
-    let version: String
-    @Environment(\.dismiss) private var dismiss
-    @State private var copiedEmail = false
-    @State private var copiedInfo = false
-    @State private var mailNotice: String?
-
-    private var environmentSummary: String {
+    private var feedbackBody: String {
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         #if arch(arm64)
         let arch = "arm64"
         #else
         let arch = "x86_64"
         #endif
-        return "JoyHarness \(version) / macOS \(os) / \(arch)"
+        return "\n\n\n\n---\nJoyHarness: \(rawVersion)\nmacOS: \(os)\nArch: \(arch)\n"
     }
 
-    private var emailSubject: String {
-        "[JoyHarness v\(version)] " + String(localized: "使用反馈")
-    }
-
-    private var emailBody: String {
-        String(localized: "请在这里写下你遇到的问题或建议：") + "\n\n\n---\n" + environmentSummary
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(String(localized: "邮件反馈"))
-                    .font(.system(size: 17, weight: .semibold))
-                Text(String(localized: "点击下方按钮可直接用系统邮件撰写；如果平时用网页邮箱，也可以一键复制邮箱地址。"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(String(localized: "收件邮箱"))
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(JoyTheme.detail)
-                        Text(FeedbackContact.email)
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                    Spacer()
-                    Button(copiedEmail ? String(localized: "已复制") : String(localized: "复制邮箱")) {
-                        copyToPasteboard(FeedbackContact.email)
-                        copiedEmail = true
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
-                    .accessibilityIdentifier("feedback-copy-email")
-                }
-
-                Divider()
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(String(localized: "环境信息"))
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(JoyTheme.detail)
-                        Text(environmentSummary)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    Spacer()
-                    Button(copiedInfo ? String(localized: "已复制") : String(localized: "复制信息")) {
-                        copyToPasteboard(environmentSummary)
-                        copiedInfo = true
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
-                    .accessibilityIdentifier("feedback-copy-info")
-                }
-            }
-            .padding(14)
-            .background(JoyTheme.cardSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(JoyTheme.cardBorder, lineWidth: 1)
-            }
-
-            Text(String(localized: "如果是排查异常，可以先在「关于」页点「导出诊断包」，再作为附件一起发来。"))
-                .font(.system(size: 11))
-                .foregroundStyle(JoyTheme.detail)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let mailNotice {
-                Text(mailNotice)
-                    .font(.system(size: 11))
-                    .foregroundStyle(JoyTheme.orange)
-            }
-
-            Divider()
-
-            HStack {
-                Spacer()
-                Button(String(localized: "关闭")) { dismiss() }
-                    .buttonStyle(SecondaryButtonStyle())
-                    .accessibilityIdentifier("feedback-close")
-                Button(String(localized: "打开邮件应用")) { openEmailComposer() }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .accessibilityIdentifier("feedback-open-mail")
-            }
-        }
-        .padding(22)
-        .frame(width: 460)
-    }
-
-    private func copyToPasteboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
-
-    private func openEmailComposer() {
-        mailNotice = nil
-        if let service = NSSharingService(named: .composeEmail), service.canPerform(withItems: [emailBody]) {
+    private func openFeedbackEmail() {
+        let subject = "[JoyHarness v\(rawVersion)] " + String(localized: "使用反馈")
+        let body = feedbackBody
+        if let service = NSSharingService(named: .composeEmail), service.canPerform(withItems: [body]) {
             service.recipients = [FeedbackContact.email]
-            service.subject = emailSubject
-            service.perform(withItems: [emailBody])
+            service.subject = subject
+            service.perform(withItems: [body])
             return
         }
         var components = URLComponents()
         components.scheme = "mailto"
         components.path = FeedbackContact.email
         components.queryItems = [
-            URLQueryItem(name: "subject", value: emailSubject),
-            URLQueryItem(name: "body", value: emailBody)
+            URLQueryItem(name: "subject", value: subject),
+            URLQueryItem(name: "body", value: body)
         ]
         if let url = components.url, NSWorkspace.shared.open(url) {
             return
         }
-        mailNotice = String(localized: "没有找到可用的系统邮件应用，请点上方「复制邮箱」用你常用的邮箱发送。")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(FeedbackContact.email, forType: .string)
+        state.lastError = String(localized: "没有找到默认邮件应用，已把反馈邮箱 \(FeedbackContact.email) 复制到剪贴板。")
     }
 }

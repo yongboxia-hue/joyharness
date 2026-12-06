@@ -97,6 +97,9 @@ struct CustomScriptTemplate: Identifiable {
 set keywords to {"Select element", "\(String(localized: "选择元素"))", "Inspect", "Element"}
 tell application "System Events"
     set frontProc to first process whose frontmost is true
+    if name of frontProc is "JoyHarness" then
+        return "\(String(localized: "当前前台是 JoyHarness 窗口。请绑定到手柄按键后，切到目标应用再按手柄触发。"))"
+    end if
     tell frontProc
         if (count of windows) is 0 then error "No active window"
         set allElems to entire contents of front window
@@ -126,7 +129,7 @@ tell application "System Events"
 end tell
 error "Element picker button not found in front window"
 """,
-                timeoutSeconds: 8
+                timeoutSeconds: 10
             ),
             CustomScriptTemplate(
                 id: "open-app",
