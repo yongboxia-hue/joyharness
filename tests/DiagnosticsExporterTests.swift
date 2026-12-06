@@ -32,6 +32,9 @@ enum DiagnosticsExporterTests {
         try encoded([
             "known_apps": ["Private App"],
             "selected_apps": ["Private App"],
+            "scripts": [
+                "pick": ["name": "Pick", "kind": "shell", "content": "curl -H 'Authorization: secret' https://example.com"]
+            ],
             "profiles": ["single_left": [:], "single_right": [:]]
         ]).write(to: config.appendingPathComponent("user.json"))
         try encoded(["running": true]).write(to: ipc.appendingPathComponent("status.json"))
@@ -65,6 +68,10 @@ enum DiagnosticsExporterTests {
         let mapping = try json(at: packageRoot.appendingPathComponent("mapping-config.json"))
         try expect(mapping["known_apps"] == nil, "known_apps leaked into diagnostics")
         try expect(mapping["selected_apps"] == nil, "selected_apps leaked into diagnostics")
+        let exportedScripts = mapping["scripts"] as? [String: Any]
+        let pickScript = exportedScripts?["pick"] as? [String: Any]
+        try expect((pickScript?["content"] as? String) == "<redacted>", "custom script content leaked into diagnostics")
+        try expect((pickScript?["name"] as? String) == "Pick", "custom script name should remain for context")
 
         let log = try String(contentsOf: packageRoot.appendingPathComponent("native-runtime.log"), encoding: .utf8)
         try expect(!log.contains(home), "home directory was not abbreviated")

@@ -82,14 +82,33 @@ actor ConfigStore {
         return root
     }
 
+    private static let backupHistoryLimit = 20
+
     private func createBackup(from data: Data) throws {
         let backupURL = configURL.deletingLastPathComponent().appendingPathComponent("backups", isDirectory: true)
         try FileManager.default.createDirectory(at: backupURL, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
-        let filename = "\(configURL.deletingPathExtension().lastPathComponent)-\(formatter.string(from: Date())).json"
+        let stem = configURL.deletingPathExtension().lastPathComponent
+        let ext = configURL.pathExtension
+        let filename = "\(stem)-\(formatter.string(from: Date())).\(ext)"
         try data.write(to: backupURL.appendingPathComponent(filename), options: .atomic)
+        pruneBackups(in: backupURL, stem: stem, ext: ext)
+    }
+
+    private func pruneBackups(in backupURL: URL, stem: String, ext: String) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: backupURL,
+            includingPropertiesForKeys: nil
+        ) else { return }
+        let matching = entries
+            .filter { $0.lastPathComponent.hasPrefix("\(stem)-") && $0.pathExtension == ext }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard matching.count > Self.backupHistoryLimit else { return }
+        for stale in matching.dropLast(Self.backupHistoryLimit) {
+            try? FileManager.default.removeItem(at: stale)
+        }
     }
 }
 

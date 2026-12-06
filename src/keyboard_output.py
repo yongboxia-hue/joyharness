@@ -152,6 +152,30 @@ def focus_input() -> None:
         logger.info("focus input did nothing: %s", error)
 
 
+def run_script(
+    script_id: str,
+    kind: str,
+    content: str,
+    timeout_seconds: float = 5.0,
+) -> None:
+    """Ask the native app to execute a user-defined script asynchronously.
+
+    Running inside the native app process inherits macOS Accessibility and
+    Automation grants and never blocks the HID read loop.
+    """
+    try:
+        result = _native_client().request(
+            "run_script",
+            script_id=script_id,
+            kind=kind,
+            content=content,
+            timeout_ms=max(500, round(float(timeout_seconds) * 1000)),
+        )
+        logger.info("run script [%s] → %s", script_id, result.get("detail", "started"))
+    except Exception as error:
+        logger.warning("run script [%s] failed: %s", script_id, error)
+
+
 def release_all() -> None:
     """Release every currently held key. Used for cleanup on exit or disconnect."""
     if _held_keys:

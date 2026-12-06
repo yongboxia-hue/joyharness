@@ -25,6 +25,7 @@ enum MappingActionDraft: Equatable {
     case appSwitch
     case windowSwitch
     case focusInput
+    case script(String)
     /// A mapping this editor does not know how to edit (a macro, say). Kept
     /// byte-for-byte so opening a button never quietly rewrites it.
     case preserved(Data, String)
@@ -62,6 +63,11 @@ enum MappingActionDraft: Equatable {
         case "app_switch_mode": return .appSwitch
         case "window_switch": return .windowSwitch
         case "focus_input": return .focusInput
+        case "script":
+            guard let scriptID = mapping["script_id"] as? String, !scriptID.isEmpty else {
+                return preserve(mapping)
+            }
+            return .script(scriptID)
         default: return preserve(mapping)
         }
     }
@@ -75,6 +81,7 @@ enum MappingActionDraft: Equatable {
         case .appSwitch: return "app_switch_mode"
         case .windowSwitch: return "window_switch"
         case .focusInput: return "focus_input"
+        case .script: return "script"
         case .disabled: return "disabled"
         default: return nil
         }
@@ -84,6 +91,7 @@ enum MappingActionDraft: Equatable {
         switch self {
         case .pending: return String(localized: "未设置")
         case .shortcut(let shortcut): return shortcut.displayLabel
+        case .script: return ActionCatalog.name(of: "script")
         case .preserved(_, let label): return label
         default: return ActionCatalog.name(of: actionName)
         }
@@ -97,6 +105,7 @@ enum MappingActionDraft: Equatable {
         case .appSwitch: return ["action": "app_switch_mode"]
         case .windowSwitch: return ["action": "window_switch"]
         case .focusInput: return ["action": "focus_input"]
+        case .script(let id): return ["action": "script", "script_id": id]
         case .preserved(let data, _): return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         }
     }
@@ -110,6 +119,7 @@ enum MappingActionDraft: Equatable {
         case .appSwitch: return ["action": "app_switch_mode"]
         case .windowSwitch: return ["action": "window_switch"]
         case .focusInput: return ["action": "focus_input"]
+        case .script(let id): return ["action": "script", "script_id": id]
         case .preserved(let data, _): return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         }
     }
@@ -314,6 +324,7 @@ struct MappingEditorSheet: View {
 }
 
 private struct ShortcutActionEditorRow: View {
+    @EnvironmentObject private var state: AppState
     let gesture: MappingGesture
     /// A button that does one thing needs no gesture name -- it is just
     /// that key. The names only earn their space once there are several.
@@ -324,6 +335,10 @@ private struct ShortcutActionEditorRow: View {
     @State private var showManualInput = false
     @State private var validationMessage: String?
     @State private var isRecording = false
+    @State private var editingScript: CustomScriptDefinition?
+    @State private var isCreatingScript = false
+    @State private var scriptRunBanner: ScriptRunResult?
+    @State private var isRunningScript = false
     @FocusState private var isTyping: Bool
 
     var body: some View {
@@ -371,8 +386,17 @@ private struct ShortcutActionEditorRow: View {
                             .stroke(JoyTheme.cardBorder, lineWidth: 1)
                     }
                     .help(String(localized: "这是内置动作，请从上面的菜单选择"))
+            } else if case .script(let scriptID) = action {
+                scriptField(scriptID: scriptID)
             } else {
                 shortcutField
+            }
+
+            if let scriptRunBanner {
+                Text(scriptRunBanner.summary)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(scriptRunBanner.ok ? JoyTheme.green : JoyTheme.orange)
+                    .lineLimit(2)
             }
 
             if let validationMessage {
@@ -380,6 +404,20 @@ private struct ShortcutActionEditorRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
             }
+        }
+        .sheet(isPresented: $isCreatingScript) {
+            ScriptInlineEditorSheet { created in
+                action = .script(created.id)
+                scriptRunBanner = nil
+            }
+            .environmentObject(state)
+        }
+        .sheet(item: $editingScript) { script in
+            ScriptInlineEditorSheet(initial: script) { updated in
+                action = .script(updated.id)
+                scriptRunBanner = nil
+            }
+            .environmentObject(state)
         }
         // `action` can change out from under this row without going through
         // one of the handlers below -- e.g. the sheet's "恢复推荐" button
@@ -425,6 +463,15 @@ private struct ShortcutActionEditorRow: View {
             ForEach(ActionCatalog.editableActions, id: \.self) { action in
                 specialButton(ActionCatalog.name(of: action), .builtIn(action))
             }
+            Divider()
+            if !state.customScripts.isEmpty {
+                ForEach(state.customScripts) { script in
+                    specialButton(String(localized: "脚本：\(script.name)"), .script(script.id))
+                }
+            }
+            Button(String(localized: "新建自定义脚本…")) {
+                isCreatingScript = true
+            }
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -436,6 +483,51 @@ private struct ShortcutActionEditorRow: View {
     private var isBuiltInAction: Bool {
         guard let name = action.actionName else { return false }
         return ActionCatalog.twoLevelActions.contains(name)
+    }
+
+    private func scriptField(scriptID: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "terminal")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(JoyTheme.blue)
+            Text(state.scriptName(for: scriptID))
+                .font(.system(size: 14, weight: .semibold))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if let script = state.script(for: scriptID) {
+                Button(isRunningScript ? String(localized: "运行中…") : String(localized: "试运行")) {
+                    guard !isRunningScript else { return }
+                    isRunningScript = true
+                    scriptRunBanner = nil
+                    state.testRunScript(script) { result in
+                        isRunningScript = false
+                        scriptRunBanner = result
+                    }
+                }
+                .buttonStyle(JoyLinkButtonStyle())
+                .disabled(isRunningScript)
+
+                Button(String(localized: "编辑")) {
+                    editingScript = script
+                }
+                .buttonStyle(JoyLinkButtonStyle())
+            }
+            Button(action: clearValue) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(JoyTheme.detail)
+            }
+            .buttonStyle(.plain)
+            .help(String(localized: "清空"))
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 48)
+        .background(JoyTheme.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(JoyTheme.cardBorder, lineWidth: 1)
+        }
     }
 
     /// The shortcut, and both ways of putting one there, inside a single

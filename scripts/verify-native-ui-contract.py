@@ -191,7 +191,7 @@ for literal in ('"fn", "按一下"', '"⌘V"', '"⌥A"', '"↩", "按一下"', '
 #    Authority: config_loader (BUILT_IN_ACTIONS + GESTURE_SLOTS + passthrough).
 #    Restated by: key_mapper's dispatch, MappingActionDraft, ActionCatalog.
 # --------------------------------------------------------------------------
-ACTIONS = set(BUILT_IN_ACTIONS) | set(GESTURE_SLOTS) | {"passthrough", "disabled"}
+ACTIONS = set(BUILT_IN_ACTIONS) | set(GESTURE_SLOTS) | {"passthrough", "script", "disabled"}
 dispatched = set(re.findall(r'action == "(\w+)"', key_mapper_src))
 catalogued = set(re.findall(r'"(\w+)": (?:String\(localized: )?"', action_catalog))
 drafted = set(re.findall(r'case "(\w+)": return \.', mapping_editor))
@@ -213,7 +213,7 @@ forbid(read("src", "constants.py"), "VALID_ACTIONS",
 # The CLI summary is the only surface outside the app that describes mappings,
 # and it is what the runtime build runs as its smoke test. It once printed "?"
 # for fifteen of the sixteen shipped mappings.
-for shape in ('if action == "passthrough"', 'if action in GESTURE_SLOTS'):
+for shape in ('if action == "passthrough"', 'if action == "script"', 'if action in GESTURE_SLOTS'):
     require(main_src, shape, f"--list-controls no longer understands {shape}")
 _summarised = set(re.findall(r'"(\w+)": "', main_src.split("_BUILT_IN_SUMMARIES = {")[1].split("}")[0]))
 check(set(BUILT_IN_ACTIONS) <= _summarised, "--list-controls cannot describe every built-in",
@@ -393,9 +393,18 @@ require(runtime_manager, 'environment["JOYHARNESS_INPUT_BACKEND"] = "native"', "
 require(runtime_manager, '"--native-client"', "headless bundled runtime mode")
 require(status_bar, "MenuBarIconRenderer.image", "custom menu-bar icon")
 require(status_bar, "button.contentTintColor = nil", "system-controlled template tint")
+require(status_bar, "button.appearsDisabled", "dimmed menu-bar icon when disconnected or asleep")
 require(menu_bar_icon, "image.isTemplate = true", "native template image")
 require(menu_bar_icon, "case paused", "paused menu-bar badge")
 require(menu_bar_icon, "case warning", "warning menu-bar badge")
+require(menu_bar_icon, "case asleep", "asleep menu-bar badge")
+require(mapping_view, '.accessibilityIdentifier("manage-scripts-button")', "custom scripts manager button")
+require(settings_view, '.accessibilityIdentifier("idle-sleep-picker")', "idle sleep duration picker")
+require(settings_view, '.accessibilityIdentifier("idle-sleep-imu-toggle")', "pre-sleep IMU toggle")
+require(settings_view, '.accessibilityIdentifier("idle-sleep-buzz-toggle")', "pre-sleep long buzz toggle")
+require(about_view, '.accessibilityIdentifier("send-feedback-button")', "email feedback entry")
+require(read("macos", "JoyHarnessNative", "DiagnosticsExporter.swift"), '"<redacted>"', "diagnostics redacts custom script content")
+require(read("scripts", "mirror-watch.sh"), "last_mirrored", "mirror-watch skips COS poll when already mirrored")
 
 forbid(settings_view, '.disabled(state.buildFlavor == "preview")', "Preview still disables the login-item control")
 all_swift = "\n".join(path.read_text(encoding="utf-8") for path in NATIVE.glob("*.swift"))
@@ -405,7 +414,8 @@ check(not (NATIVE / "PermissionsView.swift").exists(),
       "PermissionsView is back; authorization belongs in SettingsView")
 check((NATIVE / "SettingsView.swift").exists(), "SettingsView.swift is gone")
 for _control in ("appearance-picker", "launch-at-login-toggle",
-                 "idle-sleep-toggle", "auto-update-toggle"):
+                 "idle-sleep-toggle", "idle-sleep-picker", "idle-sleep-imu-toggle",
+                 "idle-sleep-buzz-toggle", "auto-update-toggle"):
     forbid(about_view, _control,
            f"关于 carries the {_control} control again; preferences belong on 设置")
 check("case settings" in app_model and "case .settings: SettingsView()" in root_view,
@@ -589,7 +599,7 @@ check(f"runtimeAlreadyRunningExitCode: Int32 = {process_guard.EXIT_ALREADY_RUNNI
 # Every hidapi call goes through hid_access, which serialises them. Calling the
 # library directly puts a second thread inside its C code with the GIL
 # released, which is what aborted the runtime out of malloc on 2026-09-14.
-for module in ("side_button_reader", "keep_alive", "runtime", "joycon_reader"):
+for module in ("side_button_reader", "runtime", "joycon_reader"):
     source = read("src", f"{module}.py")
     check("import hid\n" not in source and "hid.enumerate" not in source
           and "hid.device()" not in source,

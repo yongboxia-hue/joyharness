@@ -124,8 +124,23 @@ def validate_config(config: dict) -> list[str]:
         errors.append(f"stick_mode must be '4dir' or '8dir', got '{stick_mode}'")
 
     idle_sleep = config.get("idle_sleep_minutes", 0)
-    if not isinstance(idle_sleep, (int, float)) or idle_sleep < 0:
+    if not isinstance(idle_sleep, (int, float)) or isinstance(idle_sleep, bool) or idle_sleep < 0:
         errors.append(f"idle_sleep_minutes must be 0 or a positive number, got {idle_sleep}")
+
+    for flag_name in ("idle_sleep_imu_enabled", "idle_sleep_buzz_enabled"):
+        if flag_name in config and not isinstance(config[flag_name], bool):
+            errors.append(f"{flag_name} must be a boolean, got {config[flag_name]!r}")
+
+    scripts = config.get("scripts")
+    valid_script_ids: set[str] = set()
+    if scripts is not None:
+        if not isinstance(scripts, dict):
+            errors.append("scripts must be a JSON object mapping script_id to definition")
+        else:
+            for script_id, definition in scripts.items():
+                errors.extend(_validate_script_definition(script_id, definition))
+                if isinstance(script_id, str) and script_id.strip():
+                    valid_script_ids.add(script_id)
 
     poll_interval = config.get("poll_interval", 0.01)
     if not isinstance(poll_interval, (int, float)) or poll_interval <= 0:
@@ -163,7 +178,7 @@ def validate_config(config: dict) -> list[str]:
             if btn_name not in btn_names:
                 errors.append(f"[{mode}] Unknown button name: '{btn_name}'")
                 continue
-            errors.extend(_validate_mapping_entry(f"[{mode}] {btn_name}", mapping))
+            errors.extend(_validate_mapping_entry(f"[{mode}] {btn_name}", mapping, valid_script_ids))
 
         for missing in sorted({"up", "down", "left", "right"} - set(sticks)):
             errors.append(f"[{mode}] Missing mapping for stick direction '{missing}'")
@@ -171,7 +186,7 @@ def validate_config(config: dict) -> list[str]:
             if dir_name not in STICK_DIRECTIONS:
                 errors.append(f"[{mode}] Unknown stick direction: '{dir_name}'")
                 continue
-            errors.extend(_validate_mapping_entry(f"[{mode}] {dir_name}", mapping))
+            errors.extend(_validate_mapping_entry(f"[{mode}] {dir_name}", mapping, valid_script_ids))
 
     return errors
 
@@ -179,6 +194,9 @@ def validate_config(config: dict) -> list[str]:
 # Built-in actions whose two levels are part of the action itself rather
 # than something the user configures (tap switches, hold opens a chooser).
 BUILT_IN_ACTIONS = ("window_switch", "app_switch_mode", "focus_input", "screenshot", "window_picker")
+
+# Supported custom script execution kinds.
+SCRIPT_KINDS = ("applescript", "shell", "file")
 
 # Actions that split one button into several, by how long or how often it
 # is pressed. Each named slot holds one discrete action.
@@ -189,15 +207,54 @@ GESTURE_SLOTS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _validate_mapping_entry(name: str, mapping: dict) -> list[str]:
+def _validate_script_definition(script_id, definition) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(script_id, str) or not script_id.strip():
+        return ["scripts keys must be non-empty strings"]
+    if not isinstance(definition, dict):
+        return [f"scripts.{script_id} must be an object"]
+    name = definition.get("name")
+    if not isinstance(name, str) or not name.strip():
+        errors.append(f"scripts.{script_id}.name must be a non-empty string")
+    kind = definition.get("kind")
+    if kind not in SCRIPT_KINDS:
+        errors.append(f"scripts.{script_id}.kind must be one of {', '.join(SCRIPT_KINDS)}, got {kind!r}")
+    content = definition.get("content")
+    if not isinstance(content, str) or not content.strip():
+        errors.append(f"scripts.{script_id}.content must be a non-empty string")
+    timeout = definition.get("timeout_seconds", 5)
+    if (
+        not isinstance(timeout, (int, float))
+        or isinstance(timeout, bool)
+        or not (0 < timeout <= 60)
+    ):
+        errors.append(f"scripts.{script_id}.timeout_seconds must be in (0, 60], got {timeout!r}")
+    return errors
+
+
+def _validate_script_ref(name: str, mapping: dict, valid_script_ids: set[str] | None) -> list[str]:
+    script_id = mapping.get("script_id")
+    if not isinstance(script_id, str) or not script_id.strip():
+        return [f"'{name}' script action requires a non-empty 'script_id'"]
+    if valid_script_ids is not None and script_id not in valid_script_ids:
+        return [f"'{name}' references unknown script_id '{script_id}'"]
+    return []
+
+
+def _validate_mapping_entry(
+    name: str,
+    mapping: dict,
+    valid_script_ids: set[str] | None = None,
+) -> list[str]:
     """Validate one button or stick-direction mapping.
 
-    A mapping is exactly one of three things, and its shape says which:
+    A mapping is one of four shapes:
 
     - passthrough: the button *is* the key. Modifiers stay down while it is
       held and the rest repeats, exactly like the keyboard key it stands for.
     - a gesture split (short_long / double_tap / multi_trigger): each named
       slot holds one discrete action.
+    - script: runs a user-defined custom script from top-level `scripts`.
     - a built-in whose two levels are fixed.
 
     `repeat` is rejected everywhere. How a held key repeats comes from the
@@ -220,6 +277,10 @@ def _validate_mapping_entry(name: str, mapping: dict) -> list[str]:
         errors.extend(_validate_keys(name, mapping.get("keys")))
         return errors
 
+    if action == "script":
+        errors.extend(_validate_script_ref(name, mapping, valid_script_ids))
+        return errors
+
     if action in GESTURE_SLOTS:
         # Absent means "use the profile's long_press_threshold"; only a button
         # that deliberately differs carries its own number.
@@ -232,7 +293,7 @@ def _validate_mapping_entry(name: str, mapping: dict) -> list[str]:
         for slot in slots:
             entry = mapping.get(slot)
             if entry is not None:
-                errors.extend(_validate_inline_mapping_entry(f"{name}.{slot}", entry))
+                errors.extend(_validate_inline_mapping_entry(f"{name}.{slot}", entry, valid_script_ids))
         return errors
 
     if action in BUILT_IN_ACTIONS or action == "disabled":
@@ -254,8 +315,12 @@ def _validate_keys(name: str, keys) -> list[str]:
     return errors
 
 
-def _validate_inline_mapping_entry(name: str, mapping: dict) -> list[str]:
-    """Validate one slot of a gesture split -- a set of keys, or a built-in."""
+def _validate_inline_mapping_entry(
+    name: str,
+    mapping: dict,
+    valid_script_ids: set[str] | None = None,
+) -> list[str]:
+    """Validate one slot of a gesture split -- keys, a custom script, or a built-in."""
     if not isinstance(mapping, dict):
         return [f"'{name}' must be a dict, got {type(mapping).__name__}"]
     if "repeat" in mapping:
@@ -265,9 +330,11 @@ def _validate_inline_mapping_entry(name: str, mapping: dict) -> list[str]:
         return _validate_keys(name, mapping["keys"])
 
     action = mapping.get("action")
+    if action == "script":
+        return _validate_script_ref(name, mapping, valid_script_ids)
     if action in BUILT_IN_ACTIONS or action == "disabled":
         return []
-    return [f"'{name}' must set 'keys', or name a built-in action"]
+    return [f"'{name}' must set 'keys', reference a script, or name a built-in action"]
 
 
 def _is_valid_key(key_name: str) -> bool:

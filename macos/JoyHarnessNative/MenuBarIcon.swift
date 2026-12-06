@@ -4,6 +4,7 @@ enum MenuBarIconBadge {
     case none
     case paused
     case warning
+    case asleep
 }
 
 @MainActor
@@ -12,12 +13,14 @@ enum MenuBarIconRenderer {
     private static let normalImage = render(badge: .none)
     private static let pausedImage = render(badge: .paused)
     private static let warningImage = render(badge: .warning)
+    private static let asleepImage = render(badge: .asleep)
 
     static func image(badge: MenuBarIconBadge) -> NSImage {
         switch badge {
         case .none: return normalImage
         case .paused: return pausedImage
         case .warning: return warningImage
+        case .asleep: return asleepImage
         }
     }
 
@@ -69,6 +72,19 @@ enum MenuBarIconRenderer {
         case .warning:
             NSBezierPath(roundedRect: NSRect(x: 11.35, y: 13.25, width: 1.3, height: 3.25), xRadius: 0.55, yRadius: 0.55).fill()
             fillCircle(center: NSPoint(x: 12, y: 17.65), radius: 0.72)
+        case .asleep:
+            // A small "z" glyph between the two halves so a glance at the menu
+            // bar distinguishes a sleeping controller from an active one.
+            let path = NSBezierPath()
+            path.lineWidth = 1.15
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.move(to: NSPoint(x: 10.6, y: 14.0))
+            path.line(to: NSPoint(x: 13.4, y: 14.0))
+            path.line(to: NSPoint(x: 10.6, y: 17.6))
+            path.line(to: NSPoint(x: 13.4, y: 17.6))
+            NSColor.black.setStroke()
+            path.stroke()
         }
     }
 

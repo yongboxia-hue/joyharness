@@ -330,3 +330,75 @@
 "正在转成文字…" = "Turning it into text…";
 "说的话会出现在这里" = "What you say appears here";
 "说话：按一下开始，再按一下结束" = "Talk: press to start, press again to stop";
+
+/* v0.2.4: Sleep upgrades, custom scripts, email feedback */
+"休眠时长" = "Sleep delay";
+"%lld 分钟" = "%lld min";
+"握在手里时不休眠" = "Stay awake while held";
+"快休眠前连续检测几次体感，握在手里就继续保持唤醒，放桌上静止才睡。" = "Checks motion several times before sleeping: stays awake in your hand and sleeps only when left still.";
+"休眠前长震提醒" = "Long buzz before sleeping";
+"进入休眠前长震一下，和长按时的短震区分开。" = "Buzzes longer right before sleeping so it feels distinct from a short hold tick.";
+
+"自定义脚本" = "Custom Scripts";
+"跑脚本" = "Script";
+"脚本文件" = "Script File";
+"浏览器选择元素（Antigravity / 通用）" = "Select Browser Element (Antigravity / Generic)";
+"在当前前台窗口里查找并点击「选择元素 / Select element」按钮。" = "Finds and clicks the Select element button in the frontmost window.";
+"选元素" = "Pick Element";
+"选择元素" = "Select element";
+"打开或切换应用" = "Open or Switch App";
+"一键唤起指定 macOS 应用，把应用名改成你常用的即可。" = "Launches or focuses a macOS app. Replace the app name with yours.";
+"打开应用" = "Open App";
+"运行本机脚本文件" = "Run Local Script File";
+"指向本地 .sh 或 .scpt 文件，方便在外部编辑器里维护。" = "Points to a local .sh or .scpt file edited in your own editor.";
+"本地脚本" = "Local Script";
+"执行超时，已强制中止。" = "Timed out and was terminated.";
+"执行成功。" = "Finished successfully.";
+"执行失败（退出码 %d）。" = "Failed (exit code %d).";
+"这个脚本正在运行中，请稍等。" = "This script is already running. Give it a moment.";
+"找不到脚本文件：%@" = "Script file not found: %@";
+
+"请给脚本起一个名字。" = "Give this script a name.";
+"请填写脚本内容或文件路径。" = "Enter the script content or file path.";
+"脚本没保存上：%@" = "Couldn't save the script: %@";
+"没能删掉脚本：%@" = "Couldn't delete the script: %@";
+
+"保存后可在任意按键的单击、长按或双击里绑定。脚本仅在本机运行。" = "Bind saved scripts to any button tap, hold, or double tap. Scripts run locally only.";
+"空白脚本" = "Blank Script";
+"新建" = "New";
+"还没有自定义脚本" = "No custom scripts yet";
+"点右上角「新建」，或从模板开始。" = "Click New above, or start from a template.";
+"未命名脚本" = "Untitled Script";
+"编辑自定义脚本" = "Edit Custom Script";
+"保存后会自动绑定到当前按键，也可以点试运行先测一下。" = "Saving binds it to this button automatically. Click Test Run to try it first.";
+"套用模板" = "Use Template";
+"名称" = "Name";
+"如：选元素（显示在按键卡片上）" = "e.g. Pick Element (shown on the button card)";
+"类型" = "Type";
+"超时" = "Timeout";
+"%lld 秒" = "%lld s";
+"脚本文件路径" = "Script File Path";
+"脚本内容" = "Script Content";
+"选择文件…" = "Choose File…";
+"支持 .sh、.scpt、.applescript 或任意可执行文件，支持 ~ 路径。" = "Supports .sh, .scpt, .applescript, or any executable file, including ~ paths.";
+"运行中…" = "Running…";
+"试运行" = "Test Run";
+"保存脚本" = "Save Script";
+"选择脚本文件" = "Choose a Script File";
+"脚本：%@" = "Script: %@";
+"新建自定义脚本…" = "New Custom Script…";
+
+"发送反馈" = "Feedback";
+"遇到问题或有功能建议，可以通过邮件发给我。" = "Send bug reports or suggestions by email.";
+"邮件反馈" = "Email Feedback";
+"使用反馈" = "Feedback";
+"请在这里写下你遇到的问题或建议：" = "Write your issue or suggestion here:";
+"点击下方按钮可直接用系统邮件撰写；如果平时用网页邮箱，也可以一键复制邮箱地址。" = "Open your default mail app below, or copy the address if you use webmail.";
+"收件邮箱" = "Email Address";
+"已复制" = "Copied";
+"复制邮箱" = "Copy Email";
+"环境信息" = "System Info";
+"复制信息" = "Copy Info";
+"如果是排查异常，可以先在「关于」页点「导出诊断包」，再作为附件一起发来。" = "For bugs, export Diagnostics on the About page and attach the zip file.";
+"打开邮件应用" = "Open Mail App";
+"没有找到可用的系统邮件应用，请点上方「复制邮箱」用你常用的邮箱发送。" = "No mail app found. Click Copy Email above to send from your usual email client.";

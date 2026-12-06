@@ -87,6 +87,50 @@ except NativeInputError as error:
 else:
     raise AssertionError("invalid key was accepted")
 client.request("release_all")
+
+# Test real custom script execution over the gateway (shell, AppleScript, timeout, async)
+shell_res = client.request(
+    "run_script",
+    script_id="test-shell",
+    kind="shell",
+    content="echo hello-joyharness",
+    timeout_ms=3000,
+    wait=True,
+)
+assert "hello-joyharness" in shell_res.get("detail", ""), shell_res
+
+as_res = client.request(
+    "run_script",
+    script_id="test-as",
+    kind="applescript",
+    content='return "ok-applescript"',
+    timeout_ms=3000,
+    wait=True,
+)
+assert "ok-applescript" in as_res.get("detail", ""), as_res
+
+try:
+    client.request(
+        "run_script",
+        script_id="test-timeout",
+        kind="shell",
+        content="sleep 3",
+        timeout_ms=250,
+        wait=True,
+    )
+except NativeInputError as error:
+    assert error, "expected timeout error"
+else:
+    raise AssertionError("timed-out script unexpectedly succeeded")
+
+async_res = client.request(
+    "run_script",
+    script_id="test-async",
+    kind="shell",
+    content="sleep 0.1",
+    timeout_ms=2000,
+)
+assert async_res.get("detail") == "started", async_res
 """#
 }
 

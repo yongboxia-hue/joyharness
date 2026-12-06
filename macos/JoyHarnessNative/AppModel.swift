@@ -166,8 +166,12 @@ final class AppState: ObservableObject {
     @Published var rightController = ControllerStatus()
     @Published var accessibilityGranted = false
     /// Minutes of no input before a controller is asked to power down.
-    /// Zero means never, which is the shipped default.
+    /// Zero means never.
     @Published private(set) var idleSleepMinutes: Double = 0
+    /// Whether pre-sleep multi-round IMU sensing keeps a held controller awake.
+    @Published private(set) var idleSleepImuEnabled: Bool = true
+    /// Whether the controller emits a long buzz right before sleeping.
+    @Published private(set) var idleSleepBuzzEnabled: Bool = true
     /// How long a press has to last to count as 长按, read from the same config
     /// file the runtime reads so the UI and the behaviour cannot disagree.
     @Published private(set) var longPressThreshold: Double = 0.35
@@ -187,6 +191,9 @@ final class AppState: ObservableObject {
     /// The language the interface is actually in right now.
     let launchLanguage: AppLanguage = AppLanguage.stored
     @Published var mappingConfiguration = MappingConfiguration.empty
+    @Published var customScripts: [CustomScriptDefinition] = []
+    @Published var isShowingScriptManager = false
+    @Published var isSavingScript = false
     @Published var mappingConfigError: String?
     @Published var mappingDraft: MappingEditDraft?
     @Published var isSavingMapping = false
@@ -425,15 +432,51 @@ final class AppState: ObservableObject {
     private static let defaultIdleSleepMinutes: Double = 10
 
     func setIdleSleep(enabled: Bool) {
+        setIdleSleepMinutes(enabled ? Self.defaultIdleSleepMinutes : 0)
+    }
+
+    func setIdleSleepMinutes(_ minutes: Double) {
         guard !isSavingIdleSleep else { return }
+        let clamped = max(0, minutes)
         isSavingIdleSleep = true
-        let minutes = enabled ? Self.defaultIdleSleepMinutes : 0
         Task {
             do {
                 var root = try await configStore.loadJSONObject()
-                root["idle_sleep_minutes"] = minutes
+                root["idle_sleep_minutes"] = clamped
                 try await configStore.save(root)
-                idleSleepMinutes = minutes
+                idleSleepMinutes = clamped
+            } catch {
+                lastError = String(localized: "休眠设置没保存上：\(error.localizedDescription)")
+            }
+            isSavingIdleSleep = false
+        }
+    }
+
+    func setIdleSleepImuEnabled(_ enabled: Bool) {
+        guard !isSavingIdleSleep else { return }
+        isSavingIdleSleep = true
+        Task {
+            do {
+                var root = try await configStore.loadJSONObject()
+                root["idle_sleep_imu_enabled"] = enabled
+                try await configStore.save(root)
+                idleSleepImuEnabled = enabled
+            } catch {
+                lastError = String(localized: "休眠设置没保存上：\(error.localizedDescription)")
+            }
+            isSavingIdleSleep = false
+        }
+    }
+
+    func setIdleSleepBuzzEnabled(_ enabled: Bool) {
+        guard !isSavingIdleSleep else { return }
+        isSavingIdleSleep = true
+        Task {
+            do {
+                var root = try await configStore.loadJSONObject()
+                root["idle_sleep_buzz_enabled"] = enabled
+                try await configStore.save(root)
+                idleSleepBuzzEnabled = enabled
             } catch {
                 lastError = String(localized: "休眠设置没保存上：\(error.localizedDescription)")
             }
@@ -880,7 +923,10 @@ final class AppState: ObservableObject {
         if let data = try? Data(contentsOf: url),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             idleSleepMinutes = (root["idle_sleep_minutes"] as? NSNumber)?.doubleValue ?? 0
+            idleSleepImuEnabled = (root["idle_sleep_imu_enabled"] as? Bool) ?? true
+            idleSleepBuzzEnabled = (root["idle_sleep_buzz_enabled"] as? Bool) ?? true
             longPressThreshold = (root["long_press_threshold"] as? NSNumber)?.doubleValue ?? 0.35
+            customScripts = Self.parseScripts(from: root)
         }
         do {
             mappingConfiguration = try MappingConfigReader.load(from: url)
@@ -889,6 +935,126 @@ final class AppState: ObservableObject {
             mappingConfiguration = .empty
             mappingConfigError = String(localized: "读不到当前的按键配置：\(error.localizedDescription)")
         }
+    }
+
+    func script(for id: String) -> CustomScriptDefinition? {
+        customScripts.first { $0.id == id }
+    }
+
+    func scriptName(for id: String) -> String {
+        script(for: id)?.name ?? ActionCatalog.name(of: "script")
+    }
+
+    func saveScript(_ script: CustomScriptDefinition, completion: @escaping (String?) -> Void) {
+        guard !isSavingScript else { return }
+        let trimmedName = script.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContent = script.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            completion(String(localized: "请给脚本起一个名字。"))
+            return
+        }
+        guard !trimmedContent.isEmpty else {
+            completion(String(localized: "请填写脚本内容或文件路径。"))
+            return
+        }
+        let cleaned = CustomScriptDefinition(
+            id: script.id,
+            name: trimmedName,
+            kind: script.kind,
+            content: script.content,
+            timeoutSeconds: script.timeoutSeconds
+        )
+        isSavingScript = true
+        Task {
+            do {
+                var root = try await configStore.loadJSONObject()
+                var scripts = root["scripts"] as? [String: Any] ?? [:]
+                scripts[cleaned.id] = cleaned.dictionary
+                root["scripts"] = scripts
+                try await configStore.save(root)
+                reloadMappingConfiguration()
+                completion(nil)
+            } catch {
+                completion(String(localized: "脚本没保存上：\(error.localizedDescription)"))
+            }
+            isSavingScript = false
+        }
+    }
+
+    func deleteScript(id: String, completion: @escaping (String?) -> Void) {
+        guard !isSavingScript else { return }
+        isSavingScript = true
+        Task {
+            do {
+                var root = try await configStore.loadJSONObject()
+                var scripts = root["scripts"] as? [String: Any] ?? [:]
+                scripts.removeValue(forKey: id)
+                root["scripts"] = scripts
+                Self.clearScriptReferences(id: id, in: &root)
+                try await configStore.save(root)
+                reloadMappingConfiguration()
+                completion(nil)
+            } catch {
+                completion(String(localized: "没能删掉脚本：\(error.localizedDescription)"))
+            }
+            isSavingScript = false
+        }
+    }
+
+    func testRunScript(_ script: CustomScriptDefinition, completion: @escaping (ScriptRunResult) -> Void) {
+        let timeoutMs = max(500, Int(script.timeoutSeconds * 1000))
+        Task.detached {
+            let result = ScriptRunner.shared.runAndWait(
+                scriptID: "test-\(script.id)",
+                kind: script.kind,
+                content: script.content,
+                timeoutMs: timeoutMs
+            )
+            await MainActor.run {
+                completion(result)
+            }
+        }
+    }
+
+    private static func parseScripts(from root: [String: Any]) -> [CustomScriptDefinition] {
+        guard let raw = root["scripts"] as? [String: Any] else { return [] }
+        return raw.compactMap { id, value -> CustomScriptDefinition? in
+            guard let dict = value as? [String: Any] else { return nil }
+            return CustomScriptDefinition.from(id: id, dictionary: dict)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// Disables any button or gesture slot referencing a deleted script so
+    /// config validation never fails on dangling `script_id` references.
+    private static func clearScriptReferences(id: String, in root: inout [String: Any]) {
+        guard var profiles = root["profiles"] as? [String: Any] else { return }
+        for (profileKey, rawProfile) in profiles {
+            guard var profile = rawProfile as? [String: Any],
+                  var mappings = profile["mappings"] as? [String: Any],
+                  var buttons = mappings["buttons"] as? [String: Any] else { continue }
+            for (buttonKey, rawMapping) in buttons {
+                guard var mapping = rawMapping as? [String: Any] else { continue }
+                if (mapping["action"] as? String) == "script", (mapping["script_id"] as? String) == id {
+                    buttons[buttonKey] = ["action": "disabled"]
+                    continue
+                }
+                let slotNames = ["short", "long", "single", "double", "tap", "hold"]
+                var changed = false
+                for slotName in slotNames {
+                    if let slot = mapping[slotName] as? [String: Any],
+                       (slot["action"] as? String) == "script",
+                       (slot["script_id"] as? String) == id {
+                        mapping[slotName] = ["action": "disabled"]
+                        changed = true
+                    }
+                }
+                if changed { buttons[buttonKey] = mapping }
+            }
+            mappings["buttons"] = buttons
+            profile["mappings"] = mappings
+            profiles[profileKey] = profile
+        }
+        root["profiles"] = profiles
     }
 
     func beginEditing(side: ControllerSide, button: String, displayKey: String? = nil) {

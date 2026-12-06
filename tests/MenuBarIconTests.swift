@@ -8,16 +8,19 @@ enum MenuBarIconTests {
             MenuBarIconRenderer.image(badge: .none),
             MenuBarIconRenderer.image(badge: .paused),
             MenuBarIconRenderer.image(badge: .warning),
+            MenuBarIconRenderer.image(badge: .asleep),
         ]
         let normal = alphaMetrics(for: images[0])
         let paused = alphaMetrics(for: images[1])
         let warning = alphaMetrics(for: images[2])
+        let asleep = alphaMetrics(for: images[3])
 
         precondition(normal.cornerAlpha == 0, "Menu-bar canvas must remain transparent")
         precondition(normal.visiblePixels > 0, "Menu-bar mark must contain visible pixels")
         precondition(normal.visiblePixels < normal.totalPixels / 2, "Menu-bar mark must not fill its canvas")
         precondition(paused.visiblePixels > normal.visiblePixels, "Paused badge was not rendered")
         precondition(warning.visiblePixels > normal.visiblePixels, "Warning badge was not rendered")
+        precondition(asleep.visiblePixels > normal.visiblePixels, "Asleep badge was not rendered")
         if CommandLine.arguments.count > 1 {
             writePreview(images: images, to: URL(fileURLWithPath: CommandLine.arguments[1]))
         }

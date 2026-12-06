@@ -64,6 +64,7 @@ class KeyMapper:
         mappings = get_profile(config, mode).get("mappings", {})
         long_threshold = config.get("long_press_threshold", DEFAULT_LONG_PRESS_THRESHOLD)
         self._double_tap_timeout = config.get("double_tap_timeout", DEFAULT_DOUBLE_TAP_TIMEOUT)
+        self._scripts: dict[str, dict] = dict(config.get("scripts") or {})
 
         # Build button index/name → mapping dict
         self._button_name_mappings: dict[str, dict] = {}
@@ -233,6 +234,9 @@ class KeyMapper:
             # The picker was that same tkinter overlay, so it never opened in
             # the native app. Still a valid action so a config naming it loads.
             logger.warning("window_picker [%s] does nothing: the window picker was removed", btn_name)
+
+        elif action == "script":
+            self._execute_script(mapping, btn_name)
 
         elif action == "macro":
             self._execute_macro(mapping, btn_name)
@@ -511,6 +515,7 @@ class KeyMapper:
             self.release_all()
             self._mode = mode
             self._double_tap_timeout = config.get("double_tap_timeout", DEFAULT_DOUBLE_TAP_TIMEOUT)
+            self._scripts = dict(config.get("scripts") or {})
             # Re-read in case the user changed their keyboard repeat rate in
             # System Settings since this process started.
             self._repeat_delay, self._repeat_interval = key_repeat.system_key_repeat()
@@ -551,6 +556,25 @@ class KeyMapper:
         # Release holds
 
 
+
+    def _execute_script(self, mapping: dict, btn_name: str) -> None:
+        """Dispatch a configured custom script to the native gateway."""
+        script_id = mapping.get("script_id")
+        if not isinstance(script_id, str) or not script_id:
+            logger.warning("script [%s] missing 'script_id'", btn_name)
+            return
+        definition = self._scripts.get(script_id)
+        if not isinstance(definition, dict):
+            logger.warning("script [%s] unknown script_id '%s'", btn_name, script_id)
+            return
+        kind = str(definition.get("kind", "")).strip()
+        content = str(definition.get("content", ""))
+        timeout_seconds = float(definition.get("timeout_seconds", 5.0) or 5.0)
+        if not kind or not content.strip():
+            logger.warning("script [%s] '%s' is incomplete", btn_name, script_id)
+            return
+        keyboard_output.run_script(script_id, kind, content, timeout_seconds)
+        logger.debug("script [%s] → %s (%s)", btn_name, script_id, kind)
 
     def _execute_macro(self, mapping: dict, btn_name: str) -> None:
         """Execute a macro: a sequence of steps, optionally filtered by foreground window.
@@ -724,6 +748,8 @@ class KeyMapper:
             keyboard_output.send_combination(keys)
         elif action == "screenshot":
             self._run_screenshot(paste=mapping.get("paste", True))
+        elif action == "script":
+            self._execute_script(mapping, btn_name)
         elif action == "exec":
             self._execute_exec(mapping, btn_name)
         elif action == "macro":
@@ -782,10 +808,7 @@ class KeyMapper:
 
     def _screenshot_worker(self, paste: bool) -> None:
         try:
-            if sys.platform == "darwin":
-                self._macos_screenshot_worker(paste)
-            else:
-                self._screencapture_worker(paste)
+            self._macos_screenshot_worker(paste)
         finally:
             with self._screenshot_lock:
                 self._screenshot_active = False
@@ -808,23 +831,6 @@ class KeyMapper:
             time.sleep(0.2)
             keyboard_output.send_combination(["cmd", "v"])
             logger.info("fullscreen screenshot pasted")
-
-    def _screencapture_worker(self, paste: bool) -> None:
-        front_app = _frontmost_macos_app() if paste else None
-        try:
-            result = subprocess.run(["screencapture", "-cx"], timeout=10)
-        except Exception:
-            logger.exception("screenshot failed")
-            return
-
-        if result.returncode != 0:
-            logger.info("screenshot cancelled or failed: %s", result.returncode)
-            return
-
-        if paste:
-            _activate_macos_app(front_app)
-            time.sleep(0.2)
-            keyboard_output.send_combination(["cmd", "v"])
 
 
 def _button_label(button_index: int, mode: str = "single_right") -> str:

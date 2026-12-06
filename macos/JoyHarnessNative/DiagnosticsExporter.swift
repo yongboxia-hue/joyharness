@@ -44,7 +44,6 @@ enum DiagnosticsExporter {
 
         copyIfPresent(snapshot.ipcURL.appendingPathComponent("status.json"), to: root.appendingPathComponent("runtime-status.json"))
         copySanitizedConfig(from: snapshot.runtimeURL.appendingPathComponent("config/user.json"), to: root.appendingPathComponent("mapping-config.json"))
-        copyLogTail(from: snapshot.runtimeURL.appendingPathComponent("logs/joyharness-app.log"), to: root.appendingPathComponent("runtime.log"))
         copyLogTail(from: snapshot.runtimeURL.appendingPathComponent("Logs/runtime.log"), to: root.appendingPathComponent("native-runtime.log"))
 
         try? manager.removeItem(at: destination)
@@ -75,6 +74,15 @@ enum DiagnosticsExporter {
               var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         root.removeValue(forKey: "known_apps")
         root.removeValue(forKey: "selected_apps")
+        if let rawScripts = root["scripts"] as? [String: Any] {
+            var redacted: [String: Any] = [:]
+            for (id, value) in rawScripts {
+                guard var entry = value as? [String: Any] else { continue }
+                entry["content"] = "<redacted>"
+                redacted[id] = entry
+            }
+            root["scripts"] = redacted
+        }
         try? writeJSON(root, to: destination)
     }
 

@@ -14,6 +14,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
   -target "$(uname -m)-apple-macos13.0" \
   -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
   "$ROOT_DIR/macos/JoyHarnessNative/KeyboardShortcut.swift" \
+  "$ROOT_DIR/macos/JoyHarnessNative/ScriptRunner.swift" \
   "$ROOT_DIR/macos/JoyHarnessNative/InputGateway.swift" \
   "$ROOT_DIR/macos/JoyHarnessNative/InputFocus.swift" \
   "$ROOT_DIR/tests/NativeInputGatewayTests.swift" \

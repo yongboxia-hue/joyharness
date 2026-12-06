@@ -14,9 +14,17 @@
 # differ, and the mirror itself overwrites every object with the same bytes and
 # reads them back.
 #
-# Usage: scripts/mirror-watch.sh [--once]
+# Usage: scripts/mirror-watch.sh [--once] [--force-check]
 
 set -euo pipefail
+
+FORCE_CHECK=0
+for arg in "$@"; do
+  case "$arg" in
+    --force-check) FORCE_CHECK=1 ;;
+    --once) ;;
+  esac
+done
 
 # Where the repository is, from this script's point of view.
 #
@@ -29,9 +37,12 @@ here="$(cd "$(dirname "$0")" && pwd)"
 if [ -d "$here/repo/.git" ]; then
   cd "$here/repo"
   export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  default_state_file="$here/.last-mirrored-tag"
 else
   cd "$here/.."
+  default_state_file="${TMPDIR:-/tmp}/joyharness-last-mirrored-tag"
 fi
+state_file="${JOYHARNESS_MIRROR_STATE_FILE:-$default_state_file}"
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 
@@ -50,17 +61,29 @@ if [ -z "$published" ]; then
   exit 0
 fi
 
+# Avoid hitting the COS bucket every 10 minutes (~144 GET/day) when GitHub's
+# latest release has already been mirrored. COS Lighthouse buckets have no
+# access logs, so keeping mirror traffic out of the bucket lets GetRequests
+# reflect real Sparkle daily update checks.
+last_mirrored="$(cat "$state_file" 2>/dev/null || true)"
+if [ "$FORCE_CHECK" = "0" ] && [ "$last_mirrored" = "$published" ]; then
+  log "$published already recorded as mirrored; skipping bucket poll."
+  exit 0
+fi
+
 feed_url="${JOYHARNESS_FEED_URL:-https://joyharness-1305183734.cos.ap-shanghai.myqcloud.com/appcast.xml}"
 announced="$(curl --silent --max-time 20 "$feed_url" \
   | sed -n 's/.*<sparkle:version>\([^<]*\)<.*/\1/p' | head -1 || true)"
 
 if [ "$announced" = "${published#v}" ]; then
+  printf '%s\n' "$published" > "$state_file"
   log "$published is already mirrored."
   exit 0
 fi
 
 log "Bucket announces ${announced:-nothing}, GitHub has $published. Mirroring."
 if bash scripts/mirror-release-to-cos.sh "$published"; then
+  printf '%s\n' "$published" > "$state_file"
   log "Mirrored $published."
   # A release finishing unattended is worth one line on screen -- silent
   # success is indistinguishable from an agent that never ran.

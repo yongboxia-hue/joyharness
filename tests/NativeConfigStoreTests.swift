@@ -37,7 +37,17 @@ enum NativeConfigStoreTests {
 
         let backups = try manager.contentsOfDirectory(at: configDirectory.appendingPathComponent("backups"), includingPropertiesForKeys: nil)
         try expect(backups.count == 2, "expected two timestamped backups, found \(backups.count)")
-        print("Native ConfigStore success and rollback tests passed.")
+
+        // Verify backup history is pruned to at most 20 files.
+        let pruneResponder = Task { try await respond(ipcURL: ipcDirectory, outcomes: Array(repeating: true, count: 22)) }
+        for index in 0..<22 {
+            try await Task.sleep(nanoseconds: 5_000_000)
+            try await store.save(config(marker: "save-\(index)"))
+        }
+        try await pruneResponder.value
+        let prunedBackups = try manager.contentsOfDirectory(at: configDirectory.appendingPathComponent("backups"), includingPropertiesForKeys: nil)
+        try expect(prunedBackups.count == 20, "expected backups to be pruned to 20, found \(prunedBackups.count)")
+        print("Native ConfigStore success, rollback, and backup-pruning tests passed.")
     }
 
     private static func config(marker: String) -> [String: Any] {

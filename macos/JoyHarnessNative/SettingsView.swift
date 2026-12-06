@@ -26,6 +26,18 @@ struct SettingsView: View {
     }
 
     private var languagePending: Bool { state.language != state.launchLanguage }
+    private static let sleepDurationOptions: [Double] = [0, 5, 10, 20, 30, 60]
+
+    private var selectedSleepOption: Double {
+        let current = state.idleSleepMinutes
+        if Self.sleepDurationOptions.contains(current) { return current }
+        return current > 0 ? 10 : 0
+    }
+
+    private func sleepOptionTitle(_ minutes: Double) -> String {
+        if minutes <= 0 { return String(localized: "关闭") }
+        return String(localized: "\(Int(minutes)) 分钟")
+    }
 
     var body: some View {
         ScrollView {
@@ -139,16 +151,57 @@ struct SettingsView: View {
                                 : String(localized: "手柄一直连着会耗电。开启后放着不用它会自己睡，按一下就醒。"),
                             tint: .secondary,
                             trailing: AnyView(
-                                Toggle("", isOn: Binding(
-                                    get: { state.idleSleepEnabled },
-                                    set: { state.setIdleSleep(enabled: $0) }
-                                ))
-                                .toggleStyle(.switch)
+                                Picker(String(localized: "休眠时长"), selection: Binding(
+                                    get: { selectedSleepOption },
+                                    set: { state.setIdleSleepMinutes($0) }
+                                )) {
+                                    ForEach(Self.sleepDurationOptions, id: \.self) { minutes in
+                                        Text(sleepOptionTitle(minutes)).tag(minutes)
+                                    }
+                                }
+                                .pickerStyle(.menu)
                                 .labelsHidden()
+                                .frame(width: 112)
                                 .disabled(state.isSavingIdleSleep)
-                                .accessibilityIdentifier("idle-sleep-toggle")
+                                .accessibilityIdentifier("idle-sleep-picker")
                             )
                         )
+                        if state.idleSleepEnabled {
+                            Divider().padding(.leading, 47).padding(.vertical, 12)
+                            InfoRow(
+                                symbol: "gyroscope",
+                                title: String(localized: "握在手里时不休眠"),
+                                detail: String(localized: "快休眠前连续检测几次体感，握在手里就继续保持唤醒，放桌上静止才睡。"),
+                                tint: .secondary,
+                                trailing: AnyView(
+                                    Toggle("", isOn: Binding(
+                                        get: { state.idleSleepImuEnabled },
+                                        set: { state.setIdleSleepImuEnabled($0) }
+                                    ))
+                                    .toggleStyle(.switch)
+                                    .labelsHidden()
+                                    .disabled(state.isSavingIdleSleep)
+                                    .accessibilityIdentifier("idle-sleep-imu-toggle")
+                                )
+                            )
+                            Divider().padding(.leading, 47).padding(.vertical, 12)
+                            InfoRow(
+                                symbol: "waveform",
+                                title: String(localized: "休眠前长震提醒"),
+                                detail: String(localized: "进入休眠前长震一下，和长按时的短震区分开。"),
+                                tint: .secondary,
+                                trailing: AnyView(
+                                    Toggle("", isOn: Binding(
+                                        get: { state.idleSleepBuzzEnabled },
+                                        set: { state.setIdleSleepBuzzEnabled($0) }
+                                    ))
+                                    .toggleStyle(.switch)
+                                    .labelsHidden()
+                                    .disabled(state.isSavingIdleSleep)
+                                    .accessibilityIdentifier("idle-sleep-buzz-toggle")
+                                )
+                            )
+                        }
                         Divider().padding(.leading, 47).padding(.vertical, 12)
                         InfoRow(
                             symbol: "arrow.down.circle",

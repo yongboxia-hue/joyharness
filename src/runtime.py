@@ -20,7 +20,6 @@ from typing import Callable
 
 from .config_loader import get_platform_config_path, load_config
 from .joycon_reader import connected_controllers
-from .keep_alive import KeepAliveManager
 from .process_guard import arm_shutdown_watchdog, watch_parent
 from .key_mapper import KeyMapper
 from .side_button_reader import RawJoyConReader
@@ -51,7 +50,6 @@ class JoyHarnessRuntime:
         # "dual" mode, no shared mutable profile selection.
         self.key_mapper_right: KeyMapper | None = None
         self.key_mapper_left: KeyMapper | None = None
-        self.keep_alive_manager: KeepAliveManager | None = None
         self.raw_reader: RawJoyConReader | None = None
         self.raw_reader_left: RawJoyConReader | None = None
         self.ipc_bridge = None
@@ -122,12 +120,6 @@ class JoyHarnessRuntime:
             self.key_mapper_right._window_cycler.app_names = selected_apps
             self.key_mapper_left._window_cycler.app_names = selected_apps
 
-        # Keep-alive (preventing display/system sleep) is a Windows-only
-        # concern from the pre-native-client era; macOS's own idle/sleep
-        # handling already respects HID activity, so this stays disabled.
-        self.keep_alive_manager = KeepAliveManager(self.stop_event)
-        self.keep_alive_manager.set_enabled(False)
-
         self.raw_reader = RawJoyConReader(
             self.stop_event,
             self.key_mapper_right,
@@ -175,8 +167,6 @@ class JoyHarnessRuntime:
             self.raw_reader.join(timeout=2.0)
         if self.raw_reader_left is not None:
             self.raw_reader_left.join(timeout=2.0)
-        if self.keep_alive_manager is not None:
-            self.keep_alive_manager.join(timeout=2.0)
         if self.ipc_bridge is not None:
             self.ipc_bridge.join(timeout=2.0)
         if self.key_mapper_right is not None:

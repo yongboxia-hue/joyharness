@@ -57,6 +57,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         button.image = statusItemIcon
         button.image?.size = MenuBarIconRenderer.displaySize
         button.contentTintColor = nil
+        button.appearsDisabled = state.availability == .disconnected
         button.toolTip = state.statusSummary
     }
 
@@ -67,7 +68,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             badge = .warning
         case .paused:
             badge = .paused
-        case .disconnected, .ready:
+        case .disconnected:
+            let anyAsleep = state.leftController.asleep || state.rightController.asleep
+            badge = anyAsleep ? .asleep : .none
+        case .ready:
             badge = .none
         }
         return MenuBarIconRenderer.image(badge: badge)

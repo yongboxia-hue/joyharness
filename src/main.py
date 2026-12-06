@@ -89,11 +89,14 @@ def _describe_mapping(mapping: dict, config: dict, default_threshold: float) -> 
     if action == "passthrough":
         return "+".join(mapping.get("keys", [])) + " (held; repeats at the system rate)"
 
+    if action == "script":
+        return _format_script_summary(mapping, config)
+
     if action in GESTURE_SLOTS:
         threshold = mapping.get("threshold", default_threshold)
         timeout = mapping.get("timeout", config.get("double_tap_timeout", 0.35))
         parts = [
-            f"{slot}={_format_inline_mapping(mapping[slot])}"
+            f"{slot}={_format_inline_mapping(mapping[slot], config)}"
             for slot in GESTURE_SLOTS[action]
             if isinstance(mapping.get(slot), dict)
         ]
@@ -118,12 +121,23 @@ _BUILT_IN_SUMMARIES = {
 }
 
 
-def _format_inline_mapping(mapping: dict) -> str:
-    """Format one gesture slot -- a set of keys, or a built-in."""
+def _format_script_summary(mapping: dict, config: dict | None = None) -> str:
+    script_id = mapping.get("script_id", "")
+    scripts = (config or {}).get("scripts") or {}
+    definition = scripts.get(script_id) if isinstance(scripts, dict) else None
+    if isinstance(definition, dict) and definition.get("name"):
+        return f"script:{definition['name']} ({definition.get('kind', 'script')})"
+    return f"script:{script_id}" if script_id else "script"
+
+
+def _format_inline_mapping(mapping: dict, config: dict | None = None) -> str:
+    """Format one gesture slot -- keys, a custom script, or a built-in."""
     keys = mapping.get("keys")
     if keys:
         return "+".join(keys)
     action = mapping.get("action")
+    if action == "script":
+        return _format_script_summary(mapping, config)
     return _BUILT_IN_SUMMARIES.get(action, action or "?")
 
 

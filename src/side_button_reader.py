@@ -8,6 +8,7 @@ full raw reader below for all buttons and stick input.
 from __future__ import annotations
 
 import logging
+import struct
 import threading
 import time
 
@@ -28,8 +29,16 @@ _STANDARD_INPUT_REPORT = 0x30
 # and power down. Reading input requires standard report mode 0x30, which
 # streams ~60 reports/sec and keeps the radio busy, so a connected Joy-Con
 # never idles out on its own -- the only way it sleeps is if we ask it to.
+_SUBCMD_SET_REPORT_MODE = 0x03
 _SUBCMD_SET_HCI_STATE = 0x06
 _HCI_STATE_SLEEP = 0x00
+
+# Subcommand 0x40 switches the 6-axis IMU on (0x01) or off (0x00). The standard
+# 0x30 report already reserves bytes 13..48 for three IMU frames, so turning it
+# on only during the pre-sleep confirmation window costs zero extra radio traffic
+# during normal use and verifies across multiple consecutive rounds whether the
+# controller is still held in hand before putting it to sleep.
+_SUBCMD_ENABLE_IMU = 0x40
 
 # Vibration has to be switched on before any rumble packet does anything.
 _SUBCMD_ENABLE_VIBRATION = 0x48
@@ -42,7 +51,22 @@ _REPORT_RUMBLE_ONLY = 0x10
 # enough to be startling in a quiet room.
 _BUZZ = bytes([0x00, 0x01, 0x40, 0x60, 0x00, 0x01, 0x40, 0x60])
 _SHORT_BUZZ_SECONDS = 0.05
-_LONG_BUZZ_SECONDS = 0.25
+_LONG_BUZZ_SECONDS = 0.28
+_SLEEP_BUZZ_SETTLE_SECONDS = 0.12
+
+# Pre-sleep multi-round IMU confirmation window. IMU stays off during normal
+# use; in the final lead window before idle_sleep expires, we enable IMU and
+# require `_IMU_CHECK_ROUNDS` consecutive quiet rounds before sleeping. Any
+# round with sustained hand micro-motion cancels sleep and turns IMU back off.
+_IMU_PRE_SLEEP_LEAD_SECONDS = 15.0
+_IMU_CHECK_ROUNDS = 3
+_IMU_SAMPLE_INTERVAL = 0.25
+# LSM6DS3 raw LSB scales: gyro ~16.4 LSB/(deg/s), accel ~4096 LSB/g.
+# Thresholds are chosen above flat-desk thermal noise (~3-12 LSB gyro, ~15-40 LSB
+# accel) while catching natural hand micro-tremor and posture shifts.
+_IMU_GYRO_DELTA_THRESHOLD = 45
+_IMU_ACCEL_DELTA_THRESHOLD = 140
+_IMU_HITS_PER_ROUND = 2
 
 
 # How long to leave the device alone after asking it to sleep, so the retry
@@ -223,8 +247,9 @@ class RawJoyConReader:
         self._buzz_long = long
         self._buzz_pending.set()
 
-    def _emit_buzz(self, dev) -> None:
-        duration = _LONG_BUZZ_SECONDS if self._buzz_long else _SHORT_BUZZ_SECONDS
+    def _emit_buzz(self, dev, *, long: bool | None = None) -> None:
+        use_long = self._buzz_long if long is None else long
+        duration = _LONG_BUZZ_SECONDS if use_long else _SHORT_BUZZ_SECONDS
         try:
             counter = self._command_counter & 0x0F
             self._command_counter = (self._command_counter + 1) & 0x0F
@@ -236,29 +261,16 @@ class RawJoyConReader:
         except OSError as e:
             logger.debug("Raw Joy-Con (%s) rumble failed: %s", self._side, e)
 
+    def _set_imu_enabled(self, dev, enabled: bool) -> bool:
+        return self._write_subcommand(dev, _SUBCMD_ENABLE_IMU, bytes([0x01 if enabled else 0x00]))
+
     def _request_sleep(self, dev) -> bool:
-        try:
-            report = bytes([0x01, self._command_counter & 0x0F]) + _NEUTRAL_RUMBLE \
-                + bytes([_SUBCMD_SET_HCI_STATE, _HCI_STATE_SLEEP])
-            self._command_counter = (self._command_counter + 1) & 0x0F
-            dev.write(report)
-            return True
-        except OSError as e:
-            logger.info("Raw Joy-Con (%s) sleep request failed: %s", self._side, e)
-            return False
+        return self._write_subcommand(dev, _SUBCMD_SET_HCI_STATE, bytes([_HCI_STATE_SLEEP]))
 
     def _request_standard_input_report(self, dev) -> None:
-        """Ask Joy-Con R to stream standard 0x30 input reports after reconnect."""
-        try:
-            report = _build_set_report_mode_command(
-                self._command_counter,
-                _STANDARD_INPUT_REPORT,
-            )
-            self._command_counter = (self._command_counter + 1) & 0x0F
-            dev.write(report)
-            logger.debug("Requested Joy-Con standard input report mode 0x30")
-        except OSError as e:
-            logger.debug("Joy-Con report-mode request failed: %s", e)
+        """Ask Joy-Con to stream standard 0x30 input reports after reconnect."""
+        if not self._write_subcommand(dev, _SUBCMD_SET_REPORT_MODE, bytes([_STANDARD_INPUT_REPORT])):
+            logger.debug("Joy-Con report-mode request failed")
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
@@ -304,6 +316,7 @@ class RawJoyConReader:
         last_report_at = time.monotonic()
         last_activity_at = time.monotonic()
         saw_standard_report = False
+        imu_checker: _PreSleepImuChecker | None = None
 
         while not self._stop_event.is_set():
             try:
@@ -320,6 +333,9 @@ class RawJoyConReader:
                 last_report_at = time.monotonic()
                 if self._handle_buttons(data) | self._handle_stick(data, deadzone, stick_mode):
                     last_activity_at = last_report_at
+                    if imu_checker is not None:
+                        self._set_imu_enabled(dev, False)
+                        imu_checker = None
                 self._handle_battery(data)
 
                 # Read fresh each time rather than once at loop start: the
@@ -327,15 +343,64 @@ class RawJoyConReader:
                 # values in this same dict. Caching it would mean the switch
                 # did nothing until the controller happened to reconnect.
                 idle_sleep = max(float(self._config.get("idle_sleep_minutes", 0) or 0), 0) * 60.0
+                imu_enabled = bool(self._config.get("idle_sleep_imu_enabled", True))
+                buzz_enabled = bool(self._config.get("idle_sleep_buzz_enabled", True))
+
+                if not idle_sleep or not imu_enabled:
+                    if imu_checker is not None:
+                        self._set_imu_enabled(dev, False)
+                        imu_checker = None
 
                 # Idle is measured from the last real input, not the last
                 # report: in 0x30 mode reports never stop arriving.
-                if idle_sleep and last_report_at - last_activity_at > idle_sleep:
+                should_sleep = False
+                if idle_sleep:
+                    idle_elapsed = last_report_at - last_activity_at
+                    if imu_enabled:
+                        lead = min(_IMU_PRE_SLEEP_LEAD_SECONDS, idle_sleep * 0.4)
+                        if imu_checker is None and idle_elapsed >= max(0.0, idle_sleep - lead):
+                            round_seconds = max(0.03, (lead * 0.8) / _IMU_CHECK_ROUNDS)
+                            sample_interval = min(_IMU_SAMPLE_INTERVAL, round_seconds / 4.0)
+                            self._set_imu_enabled(dev, True)
+                            imu_checker = _PreSleepImuChecker(
+                                started_at=last_report_at,
+                                rounds=_IMU_CHECK_ROUNDS,
+                                round_seconds=round_seconds,
+                                sample_interval=sample_interval,
+                            )
+                            logger.info(
+                                "Raw Joy-Con (%s) starting %d-round pre-sleep IMU check (%.2fs/round)",
+                                self._side,
+                                _IMU_CHECK_ROUNDS,
+                                round_seconds,
+                            )
+
+                        if imu_checker is not None:
+                            verdict = imu_checker.observe(data, last_report_at)
+                            if verdict == "active":
+                                self._set_imu_enabled(dev, False)
+                                imu_checker = None
+                                last_activity_at = last_report_at
+                                logger.info(
+                                    "Raw Joy-Con (%s) motion detected during pre-sleep check; staying awake",
+                                    self._side,
+                                )
+                            elif verdict == "idle":
+                                self._set_imu_enabled(dev, False)
+                                imu_checker = None
+                                should_sleep = True
+                    elif idle_elapsed > idle_sleep:
+                        should_sleep = True
+
+                if should_sleep:
                     logger.info(
                         "Raw Joy-Con (%s) idle for %s; asking it to sleep",
                         self._side,
                         f"{idle_sleep / 60.0:.0f} min" if idle_sleep >= 60 else f"{idle_sleep:.0f}s",
                     )
+                    if buzz_enabled:
+                        self._emit_buzz(dev, long=True)
+                        time.sleep(_SLEEP_BUZZ_SETTLE_SECONDS)
                     if self._request_sleep(dev):
                         self._asleep.set()
                     return
@@ -452,6 +517,78 @@ def _extract_stick(data: list[int], byte_offset: int) -> tuple[int, int]:
     return x, y
 
 
+def _extract_imu_sample(data: list[int] | bytes) -> tuple[int, int, int, int, int, int] | None:
+    """Unpack the first 6-axis IMU frame (ax, ay, az, gx, gy, gz) from a 49-byte 0x30 report."""
+    if len(data) < 25:
+        return None
+    raw = data if isinstance(data, (bytes, bytearray)) else bytes(data[:25])
+    return struct.unpack_from("<6h", raw, 13)
+
+
+class _PreSleepImuChecker:
+    """Multi-round pre-sleep motion check using 6-axis IMU deltas.
+
+    Runs `_rounds` consecutive check windows just before idle sleep. Each round
+    requires at least `_hits_per_round` above-threshold samples to declare the
+    controller held in hand (preventing a single stray desk bump from blocking
+    sleep), and all `_rounds` must complete without motion before confirming
+    the controller is resting still on a desk.
+    """
+
+    def __init__(
+        self,
+        started_at: float,
+        rounds: int = _IMU_CHECK_ROUNDS,
+        round_seconds: float = 4.0,
+        sample_interval: float = _IMU_SAMPLE_INTERVAL,
+        gyro_threshold: int = _IMU_GYRO_DELTA_THRESHOLD,
+        accel_threshold: int = _IMU_ACCEL_DELTA_THRESHOLD,
+        hits_per_round: int = _IMU_HITS_PER_ROUND,
+    ) -> None:
+        self._rounds = max(1, rounds)
+        self._round_seconds = max(0.01, round_seconds)
+        self._sample_interval = max(0.005, sample_interval)
+        self._gyro_threshold = gyro_threshold
+        self._accel_threshold = accel_threshold
+        self._hits_per_round = max(1, hits_per_round)
+        self._round_started_at = started_at
+        self._last_sample_at = 0.0
+        self._prev_sample: tuple[int, int, int, int, int, int] | None = None
+        self._hits_in_round = 0
+        self._quiet_rounds = 0
+
+    def observe(self, data: list[int] | bytes, now: float) -> str:
+        """Feed a 0x30 report; returns 'pending', 'active', or 'idle'."""
+        if self._last_sample_at == 0.0 or (now - self._last_sample_at) >= self._sample_interval:
+            self._last_sample_at = now
+            sample = _extract_imu_sample(data)
+            if sample is not None:
+                if self._prev_sample is not None and self._is_motion(self._prev_sample, sample):
+                    self._hits_in_round += 1
+                    if self._hits_in_round >= self._hits_per_round:
+                        return "active"
+                self._prev_sample = sample
+
+        if now - self._round_started_at >= self._round_seconds:
+            self._quiet_rounds += 1
+            if self._quiet_rounds >= self._rounds:
+                return "idle"
+            self._round_started_at = now
+            self._hits_in_round = 0
+
+        return "pending"
+
+    def _is_motion(
+        self,
+        prev: tuple[int, int, int, int, int, int],
+        curr: tuple[int, int, int, int, int, int],
+    ) -> bool:
+        accel_delta = max(abs(curr[0] - prev[0]), abs(curr[1] - prev[1]), abs(curr[2] - prev[2]))
+        gyro_delta = max(abs(curr[3] - prev[3]), abs(curr[4] - prev[4]), abs(curr[5] - prev[5]))
+        return gyro_delta >= self._gyro_threshold or accel_delta >= self._accel_threshold
+
+
 def _build_set_report_mode_command(counter: int, report_mode: int) -> bytes:
     """Build Joy-Con subcommand 0x03, which selects the input report mode."""
-    return bytes([0x01, counter & 0x0F]) + _NEUTRAL_RUMBLE + bytes([0x03, report_mode])
+    report = bytes([0x01, counter & 0x0F]) + _NEUTRAL_RUMBLE + bytes([_SUBCMD_SET_REPORT_MODE, report_mode])
+    return report.ljust(49, b"\x00")

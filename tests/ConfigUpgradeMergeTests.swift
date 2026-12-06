@@ -112,6 +112,21 @@ enum ConfigUpgradeMergeTests {
         let kept = buttons(ConfigMerge.merge(installed: dropped, incoming: incoming, baseline: baseline))
         check(kept["Capture"] != nil, "a button the new defaults do not mention is kept")
 
+        // User-created custom scripts survive upgrades to newer config versions.
+        var withScripts = installed
+        withScripts["scripts"] = [
+            "pick_elem": ["name": "选元素", "kind": "applescript", "content": "return 1", "timeout_seconds": 5]
+        ]
+        var incomingWithScripts = incoming
+        incomingWithScripts["scripts"] = [:]
+        incomingWithScripts["idle_sleep_imu_enabled"] = true
+        incomingWithScripts["idle_sleep_buzz_enabled"] = true
+        let mergedScripts = ConfigMerge.merge(installed: withScripts, incoming: incomingWithScripts, baseline: baseline)
+        let savedScripts = mergedScripts["scripts"] as? [String: Any]
+        check(savedScripts?["pick_elem"] != nil, "user custom scripts survive a config upgrade")
+        check((mergedScripts["idle_sleep_imu_enabled"] as? Bool) == true, "new sleep IMU default is added on upgrade")
+        check((mergedScripts["idle_sleep_buzz_enabled"] as? Bool) == true, "new sleep buzz default is added on upgrade")
+
         print("")
         if failures.isEmpty {
             print("Config upgrade merge tests passed (\(checks) checks).")

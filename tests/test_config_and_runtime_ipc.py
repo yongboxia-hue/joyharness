@@ -195,11 +195,15 @@ class IdleSleepTests(unittest.TestCase):
     out on its own. The only way it sleeps is if we ask it to."""
 
     SLEEP_SUBCOMMAND = bytes([0x06, 0x00])
+    IMU_ON_SUBCOMMAND = bytes([0x40, 0x01])
+    IMU_OFF_SUBCOMMAND = bytes([0x40, 0x00])
 
-    def _reader(self, minutes, device_factory, stop, sent):
+    def _reader(self, minutes, device_factory, stop, extra_config=None):
         from src import side_button_reader as sbr
 
         sbr._POST_SLEEP_GRACE = 0.05
+        sbr._LONG_BUZZ_SECONDS = 0.01
+        sbr._SLEEP_BUZZ_SETTLE_SECONDS = 0.01
 
         class Mapper:
             def set_haptic(self, callback) -> None: ...
@@ -210,26 +214,36 @@ class IdleSleepTests(unittest.TestCase):
             def stick_direction(self, d: str) -> None: ...
             def stick_centered(self) -> None: ...
 
-        reader = sbr.RawJoyConReader(
-            stop, Mapper(), {"poll_interval": 0.001, "idle_sleep_minutes": minutes}, side="R"
-        )
+        cfg = {"poll_interval": 0.001, "idle_sleep_minutes": minutes}
+        if extra_config:
+            cfg.update(extra_config)
+        reader = sbr.RawJoyConReader(stop, Mapper(), cfg, side="R")
         reader._open_joycon = device_factory
         return reader
 
     @staticmethod
-    def _report(pressed: bool) -> list[int]:
-        return [0x30, 0, 0x90, 0x08 if pressed else 0x00, 0, 0] + [0x00, 0x08, 0x80] * 2
+    def _report(pressed: bool, imu: tuple[int, int, int, int, int, int] | None = None) -> list[int]:
+        base = [0x30, 0, 0x90, 0x08 if pressed else 0x00, 0, 0] + [0x00, 0x08, 0x80] * 2
+        if imu is None:
+            return base
+        import struct
+        packed = struct.pack("<6h", *imu)
+        return base + [0] + list(packed) + [0] * 24
 
-    def test_idle_controller_is_asked_to_sleep(self) -> None:
-        sent: list[bytes] = []
+    @staticmethod
+    def _subcommands(raw_writes: list[bytes]) -> list[bytes]:
+        return [w[10:12] for w in raw_writes if len(w) >= 12 and w[0] == 0x01]
+
+    def test_idle_controller_is_asked_to_sleep_with_padded_packet_and_long_buzz(self) -> None:
+        raw_writes: list[bytes] = []
         test = self
 
         class Quiet:
             def read(self, size: int, timeout_ms: int = 50) -> list[int]:
-                return test._report(False)
+                return test._report(False, imu=(0, 0, 4096, 2, -1, 0))
 
             def write(self, data) -> None:
-                sent.append(bytes(data)[-2:])
+                raw_writes.append(bytes(data))
 
             def close(self) -> None: ...
 
@@ -243,16 +257,110 @@ class IdleSleepTests(unittest.TestCase):
             stop.set()
             return None
 
-        reader = self._reader(0.008, open_once, stop, sent)
+        reader = self._reader(0.008, open_once, stop)
         reader._loop()
 
-        self.assertIn(self.SLEEP_SUBCOMMAND, sent, "never asked the controller to sleep")
+        subcmds = self._subcommands(raw_writes)
+        self.assertIn(self.IMU_ON_SUBCOMMAND, subcmds, "pre-sleep IMU check was never enabled")
+        self.assertIn(self.IMU_OFF_SUBCOMMAND, subcmds, "pre-sleep IMU check was not turned off")
+        self.assertIn(self.SLEEP_SUBCOMMAND, subcmds, "never asked the controller to sleep")
+        sleep_packets = [w for w in raw_writes if len(w) >= 12 and w[0] == 0x01 and w[10:12] == self.SLEEP_SUBCOMMAND]
+        self.assertTrue(all(len(p) == 49 for p in sleep_packets), "sleep subcommand must be padded to 49 bytes")
+        rumble_indices = [i for i, w in enumerate(raw_writes) if w and w[0] == 0x10]
+        sleep_index = next(i for i, w in enumerate(raw_writes) if len(w) >= 12 and w[0] == 0x01 and w[10:12] == self.SLEEP_SUBCOMMAND)
+        self.assertTrue(rumble_indices and max(rumble_indices) < sleep_index, "long sleep buzz must fire before sleep")
         self.assertTrue(reader.asleep)
         self.assertEqual(reader.battery_state[0], "asleep",
                          "a sleeping controller must not report as disconnected")
 
+    def test_pre_sleep_imu_motion_keeps_held_controller_awake(self) -> None:
+        raw_writes: list[bytes] = []
+        test = self
+
+        class HeldInHand:
+            def __init__(self) -> None:
+                self.reads = 0
+
+            def read(self, size: int, timeout_ms: int = 50) -> list[int]:
+                self.reads += 1
+                # Gentle hand micro-tremor alternating gyro beyond desk noise.
+                gyro_x = 120 if (self.reads % 6) < 3 else -120
+                return test._report(False, imu=(0, 0, 4096, gyro_x, 0, 0))
+
+            def write(self, data) -> None:
+                raw_writes.append(bytes(data))
+
+            def close(self) -> None: ...
+
+        stop = threading.Event()
+        reader = self._reader(0.008, lambda: HeldInHand(), stop)
+        thread = threading.Thread(target=reader._loop)
+        thread.start()
+        time.sleep(1.1)
+        stop.set()
+        thread.join(timeout=5)
+
+        subcmds = self._subcommands(raw_writes)
+        self.assertIn(self.IMU_ON_SUBCOMMAND, subcmds, "pre-sleep IMU check should trigger")
+        self.assertIn(self.IMU_OFF_SUBCOMMAND, subcmds, "IMU should turn back off after motion extends wake")
+        self.assertNotIn(self.SLEEP_SUBCOMMAND, subcmds, "controller slept while held in hand")
+
+    def test_single_desk_bump_does_not_prevent_sleep(self) -> None:
+        from src.side_button_reader import _PreSleepImuChecker
+
+        checker = _PreSleepImuChecker(started_at=0.0, rounds=3, round_seconds=1.0, sample_interval=0.2)
+        still = self._report(False, imu=(0, 0, 4096, 0, 0, 0))
+        bump = self._report(False, imu=(0, 0, 4096, 200, 0, 0))
+
+        # Round 1: one stray spike (1 hit < 2 required), then settles back to still.
+        self.assertEqual(checker.observe(still, 0.0), "pending")
+        self.assertEqual(checker.observe(bump, 0.25), "pending")
+        self.assertEqual(checker.observe(bump, 0.50), "pending")   # same value -> delta 0
+        self.assertEqual(checker.observe(bump, 0.75), "pending")
+        self.assertEqual(checker.observe(bump, 1.05), "pending")   # round 1 done (quiet)
+        # Round 2 quiet
+        self.assertEqual(checker.observe(bump, 2.10), "pending")   # round 2 done (quiet)
+        # Round 3 quiet -> confirmed idle
+        self.assertEqual(checker.observe(bump, 3.15), "idle")
+
+    def test_imu_and_buzz_can_be_disabled(self) -> None:
+        raw_writes: list[bytes] = []
+        test = self
+
+        class Quiet:
+            def read(self, size: int, timeout_ms: int = 50) -> list[int]:
+                return test._report(False, imu=(0, 0, 4096, 150, 0, 0))
+
+            def write(self, data) -> None:
+                raw_writes.append(bytes(data))
+
+            def close(self) -> None: ...
+
+        stop = threading.Event()
+        opened = {"count": 0}
+
+        def open_once():
+            opened["count"] += 1
+            if opened["count"] == 1:
+                return Quiet()
+            stop.set()
+            return None
+
+        reader = self._reader(
+            0.008,
+            open_once,
+            stop,
+            extra_config={"idle_sleep_imu_enabled": False, "idle_sleep_buzz_enabled": False},
+        )
+        reader._loop()
+
+        subcmds = self._subcommands(raw_writes)
+        self.assertNotIn(self.IMU_ON_SUBCOMMAND, subcmds)
+        self.assertFalse(any(w and w[0] == 0x10 for w in raw_writes), "buzz fired while disabled")
+        self.assertIn(self.SLEEP_SUBCOMMAND, subcmds)
+
     def test_input_keeps_the_controller_awake(self) -> None:
-        sent: list[bytes] = []
+        raw_writes: list[bytes] = []
         test = self
 
         class Busy:
@@ -264,23 +372,23 @@ class IdleSleepTests(unittest.TestCase):
                 return test._report(self.reads % 8 < 4)
 
             def write(self, data) -> None:
-                sent.append(bytes(data)[-2:])
+                raw_writes.append(bytes(data))
 
             def close(self) -> None: ...
 
         stop = threading.Event()
-        reader = self._reader(0.008, lambda: Busy(), stop, sent)
+        reader = self._reader(0.008, lambda: Busy(), stop)
         thread = threading.Thread(target=reader._loop)
         thread.start()
         time.sleep(1.2)            # 2.5x the idle threshold, with presses throughout
         stop.set()
         thread.join(timeout=5)
 
-        self.assertNotIn(self.SLEEP_SUBCOMMAND, sent,
+        self.assertNotIn(self.SLEEP_SUBCOMMAND, self._subcommands(raw_writes),
                          "slept while the user was actively pressing buttons")
 
     def test_sleeping_is_off_unless_configured(self) -> None:
-        sent: list[bytes] = []
+        raw_writes: list[bytes] = []
         test = self
 
         class Quiet:
@@ -288,19 +396,19 @@ class IdleSleepTests(unittest.TestCase):
                 return test._report(False)
 
             def write(self, data) -> None:
-                sent.append(bytes(data)[-2:])
+                raw_writes.append(bytes(data))
 
             def close(self) -> None: ...
 
         stop = threading.Event()
-        reader = self._reader(0, lambda: Quiet(), stop, sent)
+        reader = self._reader(0, lambda: Quiet(), stop)
         thread = threading.Thread(target=reader._loop)
         thread.start()
         time.sleep(0.8)
         stop.set()
         thread.join(timeout=5)
 
-        self.assertNotIn(self.SLEEP_SUBCOMMAND, sent,
+        self.assertNotIn(self.SLEEP_SUBCOMMAND, self._subcommands(raw_writes),
                          "slept even though idle_sleep_minutes was 0")
 
     def test_negative_idle_sleep_is_rejected(self) -> None:
@@ -312,6 +420,86 @@ class IdleSleepTests(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 load_config(str(target))
             self.assertIn("idle_sleep_minutes", str(ctx.exception))
+
+
+class CustomScriptConfigAndDispatchTests(unittest.TestCase):
+    def test_valid_custom_script_loads_and_dispatches_in_button_and_gesture_slot(self) -> None:
+        from src import key_mapper as km
+
+        config = load_config()
+        config["scripts"] = {
+            "pick_elem": {
+                "name": "选元素",
+                "kind": "applescript",
+                "content": 'return "ok"',
+                "timeout_seconds": 6,
+            }
+        }
+        config["profiles"]["single_right"]["mappings"]["buttons"]["RStick"] = {
+            "action": "script",
+            "script_id": "pick_elem",
+        }
+        config["profiles"]["single_right"]["mappings"]["buttons"]["SL"] = {
+            "action": "short_long",
+            "short": {"keys": ["cmd", "l"]},
+            "long": {"action": "script", "script_id": "pick_elem"},
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "user.json"
+            save_config(config, str(target))
+            loaded = load_config(str(target))
+
+        dispatched: list[tuple] = []
+        real_output = km.keyboard_output
+        km.keyboard_output = SimpleNamespace(
+            press=lambda k: None,
+            release=lambda k: None,
+            tap=lambda k, duration=0.02: None,
+            send_combination=lambda keys, hold=0.05: None,
+            release_all=lambda: None,
+            focus_input=lambda: None,
+            run_script=lambda sid, kind, content, timeout: dispatched.append((sid, kind, content, timeout)),
+        )
+        try:
+            mapper = km.KeyMapper(loaded, mode="single_right")
+            mapper.button_down_name("RStick")
+            mapper.button_up_name("RStick")
+            self.assertEqual(dispatched, [("pick_elem", "applescript", 'return "ok"', 6.0)])
+
+            dispatched.clear()
+            mapper.button_down_name("SL")
+            time.sleep(0.40)
+            mapper.poll()
+            mapper.button_up_name("SL")
+            self.assertEqual(dispatched, [("pick_elem", "applescript", 'return "ok"', 6.0)])
+        finally:
+            km.keyboard_output = real_output
+
+    def test_unknown_script_reference_is_rejected(self) -> None:
+        config = load_config()
+        config["profiles"]["single_right"]["mappings"]["buttons"]["RStick"] = {
+            "action": "script",
+            "script_id": "missing_script",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "user.json"
+            target.write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_config(str(target))
+            self.assertIn("missing_script", str(ctx.exception))
+
+    def test_invalid_script_kind_is_rejected(self) -> None:
+        config = load_config()
+        config["scripts"] = {
+            "bad": {"name": "Bad", "kind": "python", "content": "print(1)"}
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "user.json"
+            target.write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_config(str(target))
+            self.assertIn("scripts.bad.kind", str(ctx.exception))
 
 
 class OutputHoldTests(unittest.TestCase):

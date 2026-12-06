@@ -218,6 +218,37 @@ final class InputGateway {
         case "ping": return nil
         case "focus_input":
             return try InputFocus.focusFrontmostInput()
+        case "run_script":
+            guard let scriptID = request["script_id"] as? String, !scriptID.isEmpty else {
+                throw InputGatewayError.invalidRequest("run_script requires script_id")
+            }
+            guard let rawKind = request["kind"] as? String,
+                  let kind = CustomScriptKind(rawValue: rawKind) else {
+                throw InputGatewayError.invalidRequest("run_script requires valid kind")
+            }
+            guard let content = request["content"] as? String,
+                  !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw InputGatewayError.invalidRequest("run_script requires content")
+            }
+            let timeoutMs = request["timeout_ms"] as? Int ?? 5000
+            if (request["wait"] as? Bool) == true {
+                let result = ScriptRunner.shared.runAndWait(
+                    scriptID: scriptID,
+                    kind: kind,
+                    content: content,
+                    timeoutMs: timeoutMs
+                )
+                guard result.ok else {
+                    throw InputGatewayError.invalidRequest(result.summary)
+                }
+                return result.summary
+            }
+            return ScriptRunner.shared.trigger(
+                scriptID: scriptID,
+                kind: kind,
+                content: content,
+                timeoutMs: timeoutMs
+            )
         case "press": try press(requiredKey(request))
         case "release": try release(requiredKey(request))
         case "tap":

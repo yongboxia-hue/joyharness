@@ -30,6 +30,7 @@ enum ActionCatalog {
         "focus_input": String(localized: "聚焦输入框"),
         "screenshot": String(localized: "截图"),
         "window_picker": String(localized: "选择窗口"),
+        "script": String(localized: "自定义脚本"),
         "macro": String(localized: "执行宏"),
         "exec": String(localized: "运行命令")
     ]
@@ -93,6 +94,7 @@ enum ActionCatalog {
         "window_picker": String(localized: "选窗口"),
         "focus_input": String(localized: "定位光标"),
         "screenshot": String(localized: "存成图片"),
+        "script": String(localized: "跑脚本"),
         "macro": String(localized: "一串操作"),
         "exec": String(localized: "跑命令")
     ]

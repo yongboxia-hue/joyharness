@@ -61,6 +61,7 @@ enum MappingConfigReader {
             throw CocoaError(.fileReadCorruptFile)
         }
         let profiles = root["profiles"] as? [String: Any] ?? [:]
+        let scripts = root["scripts"] as? [String: Any] ?? [:]
         var result: [ControllerSide: [MappingCardModel]] = [:]
         for side in ControllerSide.allCases {
             let profile = profiles[side.profileName] as? [String: Any] ?? [:]
@@ -72,7 +73,7 @@ enum MappingConfigReader {
                     id: button,
                     key: buttonLabel(display),
                     hotspotKey: hotspot,
-                    rows: rows(for: mapping)
+                    rows: rows(for: mapping, scripts: scripts)
                 )
             }
         }
@@ -95,7 +96,7 @@ enum MappingConfigReader {
     /// configured; gestures that were never set are simply absent rather
     /// than listed as "未设置", which used to make a button's most important
     /// behaviour (holding ⌫ to keep deleting) look unconfigured.
-    private static func rows(for mapping: [String: Any]?) -> [MappingRow] {
+    private static func rows(for mapping: [String: Any]?, scripts: [String: Any] = [:]) -> [MappingRow] {
         guard let mapping else { return [MappingRow(id: "only", gesture: nil, value: String(localized: "未设置"))] }
 
         switch mapping["action"] as? String ?? "disabled" {
@@ -103,25 +104,26 @@ enum MappingConfigReader {
             return [MappingRow(id: "single", gesture: String(localized: "单击"), value: "⌘Tab"),
                     MappingRow(id: "long", gesture: String(localized: "长按"), value: String(localized: "切换应用"))]
         case "short_long":
-            return slots(mapping, [("single", String(localized: "单击"), "short"), ("long", String(localized: "长按"), "long")])
+            return slots(mapping, [("single", String(localized: "单击"), "short"), ("long", String(localized: "长按"), "long")], scripts: scripts)
         case "double_tap":
-            return slots(mapping, [("single", String(localized: "单击"), "single"), ("double", String(localized: "双击"), "double")])
+            return slots(mapping, [("single", String(localized: "单击"), "single"), ("double", String(localized: "双击"), "double")], scripts: scripts)
         case "multi_trigger":
-            return slots(mapping, [("single", String(localized: "单击"), "tap"), ("double", String(localized: "双击"), "double"), ("long", String(localized: "长按"), "hold")])
+            return slots(mapping, [("single", String(localized: "单击"), "tap"), ("double", String(localized: "双击"), "double"), ("long", String(localized: "长按"), "hold")], scripts: scripts)
         case "disabled":
             return [MappingRow(id: "only", gesture: nil, value: String(localized: "未设置"))]
         default:
-            return [MappingRow(id: "only", gesture: nil, value: formatAction(mapping))]
+            return [MappingRow(id: "only", gesture: nil, value: formatAction(mapping, scripts: scripts))]
         }
     }
 
     private static func slots(
         _ mapping: [String: Any],
-        _ spec: [(id: String, title: String, key: String)]
+        _ spec: [(id: String, title: String, key: String)],
+        scripts: [String: Any] = [:]
     ) -> [MappingRow] {
         let rows = spec.compactMap { entry -> MappingRow? in
             guard let slot = mapping[entry.key] as? [String: Any] else { return nil }
-            let label = formatAction(slot)
+            let label = formatAction(slot, scripts: scripts)
             guard label != String(localized: "未设置") else { return nil }
             return MappingRow(id: entry.id, gesture: entry.title, value: label)
         }
@@ -129,7 +131,7 @@ enum MappingConfigReader {
     }
 
     /// Human-readable label for one mapping or one gesture slot.
-    static func formatAction(_ mapping: [String: Any]?) -> String {
+    static func formatAction(_ mapping: [String: Any]?, scripts: [String: Any] = [:]) -> String {
         guard let mapping else { return String(localized: "未设置") }
 
         // Both a passthrough button and a gesture slot are just keys; the
@@ -139,6 +141,14 @@ enum MappingConfigReader {
             if action == nil || action == "passthrough" {
                 return keys.map(keyLabel).joined()
             }
+        }
+
+        if (mapping["action"] as? String) == "script",
+           let scriptID = mapping["script_id"] as? String,
+           let definition = scripts[scriptID] as? [String: Any],
+           let name = definition["name"] as? String,
+           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return name
         }
 
         return ActionCatalog.name(of: mapping["action"] as? String ?? "disabled")

@@ -11,16 +11,26 @@ struct MappingView: View {
                 String(localized: "按键"),
                 subtitle: String(localized: "点任意一个按键，改它发出的快捷键。"),
                 trailing: AnyView(
-                    Picker(String(localized: "手柄"), selection: $state.mappingSide) {
-                        ForEach(ControllerSide.allCases) { Text($0.title).tag($0) }
+                    HStack(spacing: 10) {
+                        Button {
+                            state.isShowingScriptManager = true
+                        } label: {
+                            Label(String(localized: "自定义脚本"), systemImage: "terminal")
+                        }
+                        .buttonStyle(SecondaryButtonStyle())
+                        .accessibilityIdentifier("manage-scripts-button")
+
+                        Picker(String(localized: "手柄"), selection: $state.mappingSide) {
+                            ForEach(ControllerSide.allCases) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        // At least the width the Chinese labels were laid out for,
+                        // and wider when the labels need it: "Right Joy-Con" at a
+                        // fixed 176 ran past the page's right margin.
+                        .frame(minWidth: 176)
+                        .fixedSize()
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    // At least the width the Chinese labels were laid out for,
-                    // and wider when the labels need it: "Right Joy-Con" at a
-                    // fixed 176 ran past the page's right margin.
-                    .frame(minWidth: 176)
-                    .fixedSize()
                 )
             )
             .padding(.horizontal, 30).padding(.top, 24).padding(.bottom, 10)
@@ -38,6 +48,10 @@ struct MappingView: View {
             MappingEditorSheet(draft: draft)
                 .environmentObject(state)
                 .interactiveDismissDisabled(state.isSavingMapping)
+        }
+        .sheet(isPresented: $state.isShowingScriptManager) {
+            ScriptManagerSheet()
+                .environmentObject(state)
         }
     }
 
