@@ -106,7 +106,12 @@ def _find_windows_quartz(app_names: list[str] | None) -> list[WindowInfo]:
     return results
 
 def _find_windows_applescript(app_names: list[str] | None) -> list[WindowInfo]:
-    """Fallback AppleScript window enumeration (slow)."""
+    """Fallback AppleScript window enumeration (slow).
+
+    Uses parameterized `on run argv` so app names are never interpolated into
+    AppleScript source code. `hwnd` is stored as -1 because AppleScript entries
+    carry no real PID (preventing list indices from being mistaken for PIDs).
+    """
     results: list[WindowInfo] = []
     if app_names is None:
         script = '''
@@ -125,35 +130,38 @@ def _find_windows_applescript(app_names: list[str] | None) -> list[WindowInfo]:
             return output
         end tell
         '''
+        cmd = ["osascript", "-e", script]
     else:
-        names_str = ", ".join(f'"{n}"' for n in app_names)
-        script = f'''
-        tell application "System Events"
-            set targetNames to {{{names_str}}}
-            set output to ""
-            repeat with appName in targetNames
-                try
-                    set proc to first process whose name is appName
-                    set winNames to name of every window of proc
-                    repeat with w in winNames
-                        set output to output & appName & "||" & w & linefeed
-                    end repeat
-                end try
-            end repeat
-            return output
-        end tell
+        script = '''
+        on run argv
+            tell application "System Events"
+                set output to ""
+                repeat with appName in argv
+                    set targetName to contents of appName
+                    try
+                        set proc to first process whose name is targetName
+                        set winNames to name of every window of proc
+                        repeat with w in winNames
+                            set output to output & targetName & "||" & w & linefeed
+                        end repeat
+                    end try
+                end repeat
+                return output
+            end tell
+        end run
         '''
+        cmd = ["osascript", "-e", script, "--", *[str(n) for n in app_names]]
     try:
         result = subprocess.run(
-            ["osascript", "-e", script],
+            cmd,
             capture_output=True, text=True, timeout=5,
         )
         if result.returncode == 0 and result.stdout.strip():
-            for idx, line in enumerate(result.stdout.strip().split("\n")):
+            for line in result.stdout.strip().split("\n"):
                 parts = line.split("||", 1)
                 if len(parts) == 2:
                     app_name, title = parts[0].strip(), parts[1].strip()
-                    results.append(WindowInfo(idx, title, app_name))
+                    results.append(WindowInfo(-1, title, app_name))
     except Exception:
         logger.debug("AppleScript window enumeration failed", exc_info=True)
     return results
@@ -207,28 +215,34 @@ def _activate_via_pyobjc(pid: int, window_title: str) -> bool:
     return True
 
 def _activate_via_applescript(app_name: str, window_title: str) -> None:
-    """Fallback activation using two osascript calls (slow)."""
-    try:
-        script = f'''
-        tell application "{app_name}" to activate
+    """Fallback activation using parameterized `on run argv` (no injection)."""
+    script = '''
+    on run argv
+        set targetApp to item 1 of argv
+        set targetTitle to item 2 of argv
         tell application "System Events"
-            tell process "{app_name}"
-                try
-                    set frontmost to true
-                    perform action "AXRaise" of window "{window_title}"
-                end try
-            end tell
+            try
+                set proc to first process whose name is targetApp
+                set frontmost of proc to true
+                repeat with w in windows of proc
+                    try
+                        if name of w is targetTitle then
+                            perform action "AXRaise" of w
+                            exit repeat
+                        end if
+                    end try
+                end repeat
+            end try
         end tell
-        '''
-        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=3)
+    end run
+    '''
+    try:
+        subprocess.run(
+            ["osascript", "-e", script, "--", str(app_name), str(window_title)],
+            capture_output=True, text=True, timeout=3,
+        )
     except Exception:
-        try:
-            subprocess.run(
-                ["osascript", "-e", f'tell application "{app_name}" to activate'],
-                capture_output=True, timeout=3,
-            )
-        except Exception:
-            logger.debug("Failed to switch to %s", app_name, exc_info=True)
+        logger.debug("Failed to switch to %s", app_name, exc_info=True)
 
 def switch_to_window(hwnd_or_info) -> None:
     """Activate an application and raise a specific window on macOS."""

@@ -1,10 +1,16 @@
 import AppKit
+import Darwin
+import Security
 import SwiftUI
 
 @main
 enum JoyHarnessMain {
     @MainActor
     static func main() {
+        // Never let a peer closing a Unix socket or pipe mid-write terminate
+        // the app silently with signal 13 (SIGPIPE). Individual sockets also
+        // set SO_NOSIGPIPE in InputGateway.
+        Darwin.signal(SIGPIPE, SIG_IGN)
         let application = NSApplication.shared
         let delegate = JoyHarnessAppDelegate()
         application.delegate = delegate
@@ -20,12 +26,21 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     private var mainWindow: NSWindow?
     private var inputGateway: InputGateway?
     private var runtimeManager: RuntimeManager?
+    private var gatewayAuthToken: String?
+    private var activityToken: NSObjectProtocol?
     // Created once and kept for the app's lifetime: Sparkle's scheduled check
     // only runs while its updater is alive.
     private let updateManager = UpdateManager()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.current = self
+        // JoyHarness is an LSUIElement real-time input gateway: disable macOS
+        // App Nap so hours of background operation never throttle socket I/O
+        // or CoreGraphics key emission past the runtime timeout.
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Real-time Joy-Con input gateway"
+        )
         NSApp.setActivationPolicy(.accessory)
         configureApplicationMenu()
         configureMainWindow()
@@ -62,6 +77,10 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     func applicationWillTerminate(_ notification: Notification) {
         runtimeManager?.stop()
         inputGateway?.stop()
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
     }
 
     static func showMainWindow() {
@@ -74,6 +93,10 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
 
     static func restartRuntime() {
         current?.runtimeManager?.restart()
+    }
+
+    static func releaseAllStuckKeys() {
+        current?.inputGateway?.releaseAllHeldKeysAsync()
     }
 
     private func configureMainWindow() {
@@ -151,7 +174,12 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         // does nothing until something connects to it -- there's no reason
         // for Preview's manual "启动服务" path to talk to a different,
         // unmaintained keyboard-synthesis implementation than production.
-        let gateway = InputGateway(socketURL: AppState.shared.ipcURL.appendingPathComponent("input.sock"))
+        let token = AppState.shared.buildFlavor == "production" ? Self.generateGatewayToken() : nil
+        gatewayAuthToken = token
+        let gateway = InputGateway(
+            socketURL: AppState.shared.ipcURL.appendingPathComponent("input.sock"),
+            authToken: token
+        )
         do {
             try gateway.start()
             inputGateway = gateway
@@ -161,9 +189,24 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     private func configureRuntimeManager() {
-        let manager = RuntimeManager(state: .shared)
+        let manager = RuntimeManager(
+            state: .shared,
+            gatewayToken: gatewayAuthToken,
+            onUnexpectedExit: { [weak self] in
+                self?.inputGateway?.releaseAllHeldKeysAsync()
+            }
+        )
         runtimeManager = manager
         manager.startIfNeeded()
+    }
+
+    private static func generateGatewayToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.lowercased() + UUID().uuidString.lowercased()
     }
 
     @objc private func openAbout() {

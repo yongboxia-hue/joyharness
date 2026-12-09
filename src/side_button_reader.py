@@ -161,6 +161,7 @@ class RawJoyConReader:
         self._asleep = threading.Event()
         self._buzz_pending = threading.Event()
         self._buzz_long = False
+        self._buzz_stop_at: float | None = None
         key_mapper.set_haptic(self.buzz)
         self._battery_lock = threading.Lock()
         self._battery_state: tuple[str, int] = ("unknown", -1)
@@ -189,7 +190,11 @@ class RawJoyConReader:
             return self._battery_state
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread = threading.Thread(
+            target=self._loop,
+            name=f"JoyHarnessHidReader-{self._side}",
+            daemon=True,
+        )
         self._thread.start()
 
     def join(self, timeout: float = 2.0) -> None:
@@ -247,9 +252,37 @@ class RawJoyConReader:
         self._buzz_long = long
         self._buzz_pending.set()
 
-    def _emit_buzz(self, dev, *, long: bool | None = None) -> None:
+    def _start_buzz_nonblocking(self, dev, *, long: bool | None = None) -> None:
+        """Start rumble without blocking the HID read loop."""
         use_long = self._buzz_long if long is None else long
         duration = _LONG_BUZZ_SECONDS if use_long else _SHORT_BUZZ_SECONDS
+        try:
+            counter = self._command_counter & 0x0F
+            self._command_counter = (self._command_counter + 1) & 0x0F
+            dev.write(bytes([_REPORT_RUMBLE_ONLY, counter]) + _BUZZ)
+            self._buzz_stop_at = time.monotonic() + duration
+        except OSError as e:
+            self._buzz_stop_at = None
+            logger.debug("Raw Joy-Con (%s) rumble start failed: %s", self._side, e)
+
+    def _stop_buzz_if_due(self, dev, now: float, *, force: bool = False) -> None:
+        if self._buzz_stop_at is None:
+            return
+        if not force and now < self._buzz_stop_at:
+            return
+        self._buzz_stop_at = None
+        try:
+            counter = self._command_counter & 0x0F
+            self._command_counter = (self._command_counter + 1) & 0x0F
+            dev.write(bytes([_REPORT_RUMBLE_ONLY, counter]) + _NEUTRAL_RUMBLE)
+        except OSError as e:
+            logger.debug("Raw Joy-Con (%s) rumble stop failed: %s", self._side, e)
+
+    def _emit_buzz(self, dev, *, long: bool | None = None) -> None:
+        """Blocking pulse used immediately before putting the controller to sleep."""
+        use_long = self._buzz_long if long is None else long
+        duration = _LONG_BUZZ_SECONDS if use_long else _SHORT_BUZZ_SECONDS
+        self._buzz_stop_at = None
         try:
             counter = self._command_counter & 0x0F
             self._command_counter = (self._command_counter + 1) & 0x0F
@@ -275,34 +308,40 @@ class RawJoyConReader:
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             self._connected.clear()
-            dev = self._open_joycon()
-            if dev is None:
-                if not self._asleep.is_set():
-                    logger.info("Raw Joy-Con (%s) reader waiting for device", self._side)
-                self._stop_event.wait(2.0)
-                continue
-
-            if self._asleep.is_set():
-                # It came back, so a button was pressed on it.
-                logger.info("Raw Joy-Con (%s) woke up", self._side)
-                self._asleep.clear()
-
-            logger.info("Raw Joy-Con (%s) reader started", self._side)
+            dev = None
             try:
+                dev = self._open_joycon()
+                if dev is None:
+                    if not self._asleep.is_set():
+                        logger.info("Raw Joy-Con (%s) reader waiting for device", self._side)
+                    self._stop_event.wait(2.0)
+                    continue
+
+                if self._asleep.is_set():
+                    # It came back, so a button was pressed on it.
+                    logger.info("Raw Joy-Con (%s) woke up", self._side)
+                    self._asleep.clear()
+
+                logger.info("Raw Joy-Con (%s) reader started", self._side)
                 self._read_device(dev)
             except Exception:
-                # Anything unexpected in here -- a malformed mapping, the
-                # native gateway going away mid-press -- would otherwise
-                # escape the loop and kill this side's reader for the life of
-                # the process, leaving one controller permanently dead while
-                # the other kept working. Log it, reopen, carry on.
+                # Anything unexpected -- HID enumeration glitch, malformed
+                # mapping, native gateway timeout/disconnect -- must stay inside
+                # the reader recovery loop rather than killing the daemon thread.
                 logger.exception("Raw Joy-Con (%s) reader failed; reopening", self._side)
+                if dev is None:
+                    self._stop_event.wait(1.0)
             finally:
                 self._connected.clear()
+                self._buzz_stop_at = None
                 with self._battery_lock:
                     self._battery_state = ("asleep" if self._asleep.is_set() else "disconnected", -1)
-                hid_access.close(dev)
-                self._release_all_inputs()
+                if dev is not None:
+                    hid_access.close(dev)
+                try:
+                    self._release_all_inputs()
+                except Exception:
+                    logger.exception("Raw Joy-Con (%s) cleanup failed; continuing", self._side)
                 self._baseline = None
                 if self._asleep.is_set():
                     # Leave it alone for a moment: reopening right now would
@@ -310,39 +349,42 @@ class RawJoyConReader:
                     self._stop_event.wait(_POST_SLEEP_GRACE)
 
     def _read_device(self, dev) -> None:
-        poll_interval = max(self._config.get("poll_interval", POLL_INTERVAL), 0.001)
-        deadzone = self._config.get("deadzone", 0.2)
-        stick_mode = self._config.get("stick_mode", "4dir")
         last_report_at = time.monotonic()
-        last_activity_at = time.monotonic()
+        last_activity_at = last_report_at
         saw_standard_report = False
         imu_checker: _PreSleepImuChecker | None = None
 
         while not self._stop_event.is_set():
+            # Read fresh so live config reloads take effect without reconnecting.
+            poll_interval = max(float(self._config.get("poll_interval", POLL_INTERVAL) or POLL_INTERVAL), 0.001)
+            deadzone = float(self._config.get("deadzone", 0.2) if self._config.get("deadzone") is not None else 0.2)
+            stick_mode = str(self._config.get("stick_mode", "4dir") or "4dir")
+            read_timeout_ms = max(5, min(20, int(poll_interval * 1000)))
+
+            read_started = time.monotonic()
             try:
-                data = dev.read(64, timeout_ms=50)
+                data = dev.read(64, timeout_ms=read_timeout_ms)
             except OSError as e:
                 logger.info("Raw Joy-Con (%s) read failed (%s); reopening", self._side, e)
                 return
 
+            now = time.monotonic()
             if data and len(data) >= 12 and data[0] == 0x30:
                 if not saw_standard_report:
                     logger.info("Raw Joy-Con (%s) standard input reports active", self._side)
                     saw_standard_report = True
                     self._connected.set()
-                last_report_at = time.monotonic()
-                if self._handle_buttons(data) | self._handle_stick(data, deadzone, stick_mode):
+                last_report_at = now
+                changed = self._handle_buttons(data) | self._handle_stick(data, deadzone, stick_mode)
+                # Keep idle clock fresh while user actively holds a button or stick.
+                if changed or self._prev_buttons or self._prev_direction is not None:
                     last_activity_at = last_report_at
                     if imu_checker is not None:
                         self._set_imu_enabled(dev, False)
                         imu_checker = None
                 self._handle_battery(data)
 
-                # Read fresh each time rather than once at loop start: the
-                # setting is a toggle in the UI, and reload_config swaps the
-                # values in this same dict. Caching it would mean the switch
-                # did nothing until the controller happened to reconnect.
-                idle_sleep = max(float(self._config.get("idle_sleep_minutes", 0) or 0), 0) * 60.0
+                idle_sleep = max(float(self._config.get("idle_sleep_minutes", 0) or 0), 0.0) * 60.0
                 imu_enabled = bool(self._config.get("idle_sleep_imu_enabled", True))
                 buzz_enabled = bool(self._config.get("idle_sleep_buzz_enabled", True))
 
@@ -361,19 +403,21 @@ class RawJoyConReader:
                         if imu_checker is None and idle_elapsed >= max(0.0, idle_sleep - lead):
                             round_seconds = max(0.03, (lead * 0.8) / _IMU_CHECK_ROUNDS)
                             sample_interval = min(_IMU_SAMPLE_INTERVAL, round_seconds / 4.0)
-                            self._set_imu_enabled(dev, True)
-                            imu_checker = _PreSleepImuChecker(
-                                started_at=last_report_at,
-                                rounds=_IMU_CHECK_ROUNDS,
-                                round_seconds=round_seconds,
-                                sample_interval=sample_interval,
-                            )
-                            logger.info(
-                                "Raw Joy-Con (%s) starting %d-round pre-sleep IMU check (%.2fs/round)",
-                                self._side,
-                                _IMU_CHECK_ROUNDS,
-                                round_seconds,
-                            )
+                            if self._set_imu_enabled(dev, True):
+                                imu_checker = _PreSleepImuChecker(
+                                    started_at=last_report_at,
+                                    rounds=_IMU_CHECK_ROUNDS,
+                                    round_seconds=round_seconds,
+                                    sample_interval=sample_interval,
+                                )
+                                logger.info(
+                                    "Raw Joy-Con (%s) starting %d-round pre-sleep IMU check (%.2fs/round)",
+                                    self._side,
+                                    _IMU_CHECK_ROUNDS,
+                                    round_seconds,
+                                )
+                            elif idle_elapsed > idle_sleep:
+                                should_sleep = True
 
                         if imu_checker is not None:
                             verdict = imu_checker.observe(data, last_report_at)
@@ -393,6 +437,7 @@ class RawJoyConReader:
                         should_sleep = True
 
                 if should_sleep:
+                    self._stop_buzz_if_due(dev, now, force=True)
                     logger.info(
                         "Raw Joy-Con (%s) idle for %s; asking it to sleep",
                         self._side,
@@ -405,17 +450,8 @@ class RawJoyConReader:
                         self._asleep.set()
                     return
             else:
-                # A Joy-Con in 0x30 mode streams ~60 reports/sec whether or not
-                # anything is being pressed, so *any* real gap means the link is
-                # gone. macOS hidapi does not raise when a Bluetooth Joy-Con
-                # sleeps or drops: read() just returns empty forever. Without
-                # this check the loop spins on a dead handle indefinitely --
-                # still reporting "connected", still holding the device open so
-                # neither this reader nor anything else could reclaim it, which
-                # is exactly how a controller went permanently unresponsive
-                # while the UI kept showing it as connected.
                 timeout = _STALE_REPORT_TIMEOUT if saw_standard_report else _INPUT_REPORT_TIMEOUT
-                if time.monotonic() - last_report_at > timeout:
+                if now - last_report_at > timeout:
                     logger.info(
                         "Raw Joy-Con (%s) sent no input reports for %.0fs; closing and reopening",
                         self._side,
@@ -425,10 +461,16 @@ class RawJoyConReader:
 
             if self._buzz_pending.is_set():
                 self._buzz_pending.clear()
-                self._emit_buzz(dev)
+                self._start_buzz_nonblocking(dev)
+            self._stop_buzz_if_due(dev, now)
 
             self._key_mapper.poll()
-            time.sleep(poll_interval)
+            # Real hidapi.read(timeout_ms=...) already blocks waiting for the
+            # 60Hz report; sleeping unconditionally after every report added up
+            # to 10ms of extra latency and risked backlog queuing. Only sleep
+            # briefly when a non-blocking/mock read returned empty immediately.
+            if not data and (time.monotonic() - read_started) < 0.001:
+                time.sleep(poll_interval)
 
     def _handle_battery(self, data: list[int]) -> None:
         power_nibble = (data[2] >> 4) & 0x0F
@@ -441,6 +483,10 @@ class RawJoyConReader:
         current = _extract_buttons(data, self._button_bits)
         pressed = current - self._prev_buttons
         released = self._prev_buttons - current
+        # Commit tracked button state BEFORE invoking callbacks so an exception
+        # mid-dispatch never leaves an already-released button stuck in
+        # `_prev_buttons` for cleanup to re-process.
+        self._prev_buttons = current
 
         for name in sorted(pressed):
             logger.debug("raw button DOWN: %s", name)
@@ -452,7 +498,6 @@ class RawJoyConReader:
             self._emit_input(name, "up")
             self._key_mapper.button_up_name(name)
 
-        self._prev_buttons = current
         return bool(pressed or released)
 
     def _emit_input(self, button: str, phase: str) -> None:
@@ -476,28 +521,40 @@ class RawJoyConReader:
         filt_x, filt_y = apply_deadzone(raw_x, raw_y, deadzone)
         direction = get_direction(filt_x, filt_y, stick_mode)
 
+        if direction is not None:
+            self._center_count = 0
         if direction != self._prev_direction:
             if direction is None:
                 self._center_count += 1
                 if self._center_count >= SNAPBACK_FRAMES:
-                    self._key_mapper.stick_centered()
                     self._prev_direction = None
+                    self._key_mapper.stick_centered()
                     return True
             else:
-                self._center_count = 0
-                self._key_mapper.stick_direction(direction)
                 self._prev_direction = direction
+                self._key_mapper.stick_direction(direction)
                 return True
         return False
 
     def _release_all_inputs(self) -> None:
-        for name in sorted(self._prev_buttons):
-            self._emit_input(name, "up")
-            self._key_mapper.button_up_name(name)
+        # Cancel pending gestures and release held keys WITHOUT invoking
+        # `button_up_name()`, which would falsely trigger short-press discrete
+        # actions (e.g. Enter after a failed long-press Shift+Enter) during
+        # disconnect or gateway timeout recovery.
+        previous = sorted(self._prev_buttons)
         self._prev_buttons.clear()
         self._prev_direction = None
         self._center_count = 0
-        self._key_mapper.release_all()
+        for name in previous:
+            self._emit_input(name, "up")
+        try:
+            cancel = getattr(self._key_mapper, "cancel_all_inputs", None)
+            if callable(cancel):
+                cancel()
+            else:
+                self._key_mapper.release_all()
+        except Exception:
+            logger.exception("Raw Joy-Con (%s) failed releasing inputs during cleanup", self._side)
 
 
 def _extract_buttons(data: list[int], button_bits: dict[str, tuple[int, int]]) -> set[str]:
@@ -521,7 +578,10 @@ def _extract_imu_sample(data: list[int] | bytes) -> tuple[int, int, int, int, in
     """Unpack the first 6-axis IMU frame (ax, ay, az, gx, gy, gz) from a 49-byte 0x30 report."""
     if len(data) < 25:
         return None
-    raw = data if isinstance(data, (bytes, bytearray)) else bytes(data[:25])
+    try:
+        raw = data if isinstance(data, (bytes, bytearray)) else bytes(int(b) & 0xFF for b in data[:25])
+    except (TypeError, ValueError):
+        return None
     return struct.unpack_from("<6h", raw, 13)
 
 
@@ -555,6 +615,7 @@ class _PreSleepImuChecker:
         self._last_sample_at = 0.0
         self._prev_sample: tuple[int, int, int, int, int, int] | None = None
         self._hits_in_round = 0
+        self._samples_in_round = 0
         self._quiet_rounds = 0
 
     def observe(self, data: list[int] | bytes, now: float) -> str:
@@ -563,6 +624,7 @@ class _PreSleepImuChecker:
             self._last_sample_at = now
             sample = _extract_imu_sample(data)
             if sample is not None:
+                self._samples_in_round += 1
                 if self._prev_sample is not None and self._is_motion(self._prev_sample, sample):
                     self._hits_in_round += 1
                     if self._hits_in_round >= self._hits_per_round:
@@ -570,11 +632,13 @@ class _PreSleepImuChecker:
                 self._prev_sample = sample
 
         if now - self._round_started_at >= self._round_seconds:
-            self._quiet_rounds += 1
-            if self._quiet_rounds >= self._rounds:
-                return "idle"
+            if self._samples_in_round > 0:
+                self._quiet_rounds += 1
+                if self._quiet_rounds >= self._rounds:
+                    return "idle"
             self._round_started_at = now
             self._hits_in_round = 0
+            self._samples_in_round = 0
 
         return "pending"
 

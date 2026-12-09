@@ -23,10 +23,31 @@ enum ConfigStoreError: LocalizedError {
 actor ConfigStore {
     private let configURL: URL
     private let runtimeClient: RuntimeClient
+    private var saveInFlight = false
+    private var saveWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(configURL: URL, runtimeClient: RuntimeClient) {
         self.configURL = configURL
         self.runtimeClient = runtimeClient
+    }
+
+    private func acquireSaveSlot() async {
+        if !saveInFlight {
+            saveInFlight = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            saveWaiters.append(continuation)
+        }
+    }
+
+    private func releaseSaveSlot() {
+        if let next = saveWaiters.first {
+            saveWaiters.removeFirst()
+            next.resume()
+        } else {
+            saveInFlight = false
+        }
     }
 
     func loadJSONObject() throws -> [String: Any] {
@@ -35,6 +56,11 @@ actor ConfigStore {
     }
 
     func save(_ object: [String: Any]) async throws {
+        // Prevent Swift actor reentrancy from interleaving two saves / rollbacks
+        // across `await runtimeClient.reloadConfig()`.
+        await acquireSaveSlot()
+        defer { releaseSaveSlot() }
+
         let newData = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) + Data("\n".utf8)
         _ = try validate(newData)
         let oldData = try Data(contentsOf: configURL)

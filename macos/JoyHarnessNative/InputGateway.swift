@@ -4,6 +4,7 @@ import Foundation
 
 enum InputGatewayError: LocalizedError {
     case invalidRequest(String)
+    case unauthorized
     case unsupportedKey(String)
     case eventCreationFailed
     case socketFailure(String)
@@ -11,6 +12,7 @@ enum InputGatewayError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidRequest(let message): return message
+        case .unauthorized: return "Unauthorized input gateway client"
         case .unsupportedKey(let key): return "Unsupported key: \(key)"
         case .eventCreationFailed: return "Unable to create a keyboard event"
         case .socketFailure(let message): return message
@@ -96,21 +98,52 @@ final class CoreGraphicsKeyboardEmitter: KeyboardEventEmitting {
 }
 
 final class InputGateway {
+    private static let maxActiveClients = 32
+    private static let maxFrameBytes = 65_536
+    private static let maxDurationMs = 10_000
+    private static let idleReadTimeoutSec = 30
+    private static let partialFrameTimeoutSec = 2
+    private static let writeTimeoutSec = 2
+
     private let socketURL: URL
     private let emitter: KeyboardEventEmitting
-    private let queue = DispatchQueue(label: "com.yongboxia.joyharness.input-gateway", qos: .userInitiated)
-    private let clientQueue = DispatchQueue(label: "com.yongboxia.joyharness.input-clients", qos: .userInitiated)
+    private let authToken: String?
+    private let acceptQueue = DispatchQueue(label: "com.yongboxia.joyharness.input-gateway", qos: .userInitiated)
+    /// Per-connection readers run concurrently so a slow or stalled socket,
+    /// an Accessibility tree walk (`focus_input`), or `run_script(wait: true)`
+    /// never head-of-line blocks real-time keyboard events.
+    private let ioQueue = DispatchQueue(
+        label: "com.yongboxia.joyharness.input-io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    /// Strictly serial queue for CoreGraphics key synthesis ONLY. Never calls
+    /// `DispatchQueue.main.sync`, so `stop()` on the main thread cannot deadlock.
+    private let keyQueue = DispatchQueue(label: "com.yongboxia.joyharness.input-keys", qos: .userInteractive)
     private let stateLock = NSLock()
     private var serverFD: Int32 = -1
+    private var isStopping = false
+    private var activeClients = Set<Int32>()
     private var heldKeys = Set<String>()
 
-    init(socketURL: URL, emitter: KeyboardEventEmitting = CoreGraphicsKeyboardEmitter()) {
+    init(
+        socketURL: URL,
+        emitter: KeyboardEventEmitting = CoreGraphicsKeyboardEmitter(),
+        authToken: String? = nil
+    ) {
         self.socketURL = socketURL
         self.emitter = emitter
+        self.authToken = authToken
     }
 
     func start() throws {
-        guard serverFD < 0 else { return }
+        // Also defend standalone callers (tests, helpers) against SIGPIPE.
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        stateLock.lock()
+        let alreadyRunning = serverFD >= 0
+        stateLock.unlock()
+        guard !alreadyRunning else { return }
+
         let path = socketURL.path
         guard path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
             throw InputGatewayError.socketFailure("Input socket path is too long")
@@ -135,59 +168,210 @@ final class InputGateway {
                 Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard bindResult == 0, Darwin.listen(descriptor, 8) == 0 else {
+        guard bindResult == 0, Darwin.listen(descriptor, 32) == 0 else {
             Darwin.close(descriptor)
             throw InputGatewayError.socketFailure("Unable to bind input socket")
         }
         chmod(path, S_IRUSR | S_IWUSR)
+
+        stateLock.lock()
         serverFD = descriptor
-        queue.async { [weak self] in self?.acceptLoop(descriptor: descriptor) }
+        isStopping = false
+        stateLock.unlock()
+
+        acceptQueue.async { [weak self] in self?.acceptLoop(descriptor: descriptor) }
     }
 
     func stop() {
         stateLock.lock()
+        isStopping = true
         let descriptor = serverFD
         serverFD = -1
+        let clients = Array(activeClients)
         stateLock.unlock()
-        if descriptor >= 0 { Darwin.shutdown(descriptor, SHUT_RDWR); Darwin.close(descriptor) }
-        clientQueue.sync {
-            stateLock.lock()
-            let keys = heldKeys
-            heldKeys.removeAll()
-            stateLock.unlock()
-            for key in keys { try? emitter.setKey(key, down: false) }
+
+        if descriptor >= 0 {
+            Darwin.shutdown(descriptor, SHUT_RDWR)
+            Darwin.close(descriptor)
+        }
+        // Wake up any client thread blocked in read() or write() immediately.
+        for client in clients {
+            Darwin.shutdown(client, SHUT_RDWR)
+        }
+        keyQueue.sync {
+            _ = self.releaseAllHeldKeysOnKeyQueue()
         }
         try? FileManager.default.removeItem(at: socketURL)
     }
 
+    /// Release every key the gateway believes is held without blocking the caller.
+    /// Used when the Python runtime exits unexpectedly or when the user chooses
+    /// "释放所有按键" from the menu bar.
+    func releaseAllHeldKeysAsync() {
+        keyQueue.async { [weak self] in
+            guard let self else { return }
+            let failed = self.releaseAllHeldKeysOnKeyQueue()
+            if !failed.isEmpty {
+                NSLog("JoyHarness InputGateway: failed to release keys: %@", failed.joined(separator: ", "))
+            }
+        }
+    }
+
+    private func currentServerFD() -> Int32 {
+        stateLock.lock()
+        let fd = serverFD
+        stateLock.unlock()
+        return fd
+    }
+
     private func acceptLoop(descriptor: Int32) {
-        while serverFD == descriptor {
+        while currentServerFD() == descriptor {
             let client = Darwin.accept(descriptor, nil, nil)
-            if client < 0 { break }
-            clientQueue.async { [weak self] in self?.handleClient(client) }
+            if client < 0 {
+                let err = errno
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
+                    continue
+                }
+                break
+            }
+
+            // Set SO_NOSIGPIPE immediately on every accepted client socket so
+            // writing after a client timeout/close returns EPIPE instead of
+            // killing JoyHarness.app with SIGPIPE.
+            var one: Int32 = 1
+            _ = Darwin.setsockopt(
+                client,
+                SOL_SOCKET,
+                SO_NOSIGPIPE,
+                &one,
+                socklen_t(MemoryLayout<Int32>.size)
+            )
+
+            // Reject connections from any other local UID.
+            var peerUID: uid_t = 0
+            var peerGID: gid_t = 0
+            guard Darwin.getpeereid(client, &peerUID, &peerGID) == 0,
+                  peerUID == Darwin.geteuid() else {
+                Darwin.close(client)
+                continue
+            }
+
+            stateLock.lock()
+            let accepted = !isStopping && activeClients.count < Self.maxActiveClients
+            if accepted {
+                activeClients.insert(client)
+            }
+            stateLock.unlock()
+
+            if !accepted {
+                Darwin.close(client)
+                continue
+            }
+
+            ioQueue.async { [weak self] in self?.handleClient(client) }
         }
     }
 
     private func handleClient(_ descriptor: Int32) {
-        defer { Darwin.close(descriptor) }
+        defer {
+            stateLock.lock()
+            activeClients.remove(descriptor)
+            stateLock.unlock()
+            Darwin.close(descriptor)
+        }
+
+        Self.setSocketTimeout(descriptor, option: SO_SNDTIMEO, seconds: Self.writeTimeoutSec)
+        Self.setSocketTimeout(descriptor, option: SO_RCVTIMEO, seconds: Self.idleReadTimeoutSec)
+
         var data = Data()
+        data.reserveCapacity(1024)
         var buffer = [UInt8](repeating: 0, count: 4096)
+        var partialFrameStartedAt: CFAbsoluteTime?
+
+        // Persistent keep-alive loop: serves multiple newline-delimited JSON
+        // requests over one socket (10x+ lower IPC overhead) while remaining
+        // fully compatible with one-shot clients that close after one response.
         while true {
-            let count = Darwin.read(descriptor, &buffer, buffer.count)
-            if count <= 0 { return }
-            data.append(buffer, count: count)
-            guard let newline = data.firstIndex(of: 0x0A) else {
-                if data.count > 65_536 { return }
+            if let newline = data.firstIndex(of: 0x0A) {
+                let requestData = Data(data[..<newline])
+                data.removeSubrange(...newline)
+                partialFrameStartedAt = data.isEmpty ? nil : CFAbsoluteTimeGetCurrent()
+                Self.setSocketTimeout(
+                    descriptor,
+                    option: SO_RCVTIMEO,
+                    seconds: data.isEmpty ? Self.idleReadTimeoutSec : Self.partialFrameTimeoutSec
+                )
+
+                let response = process(requestData)
+                guard let encoded = try? JSONSerialization.data(withJSONObject: response),
+                      !encoded.isEmpty else { return }
+                var payload = encoded
+                payload.append(0x0A)
+                if !Self.writeAll(descriptor, payload) {
+                    return
+                }
                 continue
             }
-            let requestData = data[..<newline]
-            let response = process(Data(requestData))
-            guard let encoded = try? JSONSerialization.data(withJSONObject: response), !encoded.isEmpty else { return }
-            var payload = encoded + Data("\n".utf8)
-            payload.withUnsafeMutableBytes { bytes in
-                if let base = bytes.baseAddress { _ = Darwin.write(descriptor, base, bytes.count) }
+
+            if data.count > Self.maxFrameBytes {
+                return
             }
-            return
+            if let started = partialFrameStartedAt,
+               CFAbsoluteTimeGetCurrent() - started >= Double(Self.partialFrameTimeoutSec) {
+                return
+            }
+
+            let count = Darwin.read(descriptor, &buffer, buffer.count)
+            if count < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                return
+            }
+            if count == 0 {
+                return
+            }
+            if data.isEmpty {
+                partialFrameStartedAt = CFAbsoluteTimeGetCurrent()
+                Self.setSocketTimeout(descriptor, option: SO_RCVTIMEO, seconds: Self.partialFrameTimeoutSec)
+            }
+            data.append(buffer, count: count)
+        }
+    }
+
+    private static func setSocketTimeout(_ descriptor: Int32, option: Int32, seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        _ = Darwin.setsockopt(
+            descriptor,
+            SOL_SOCKET,
+            option,
+            &tv,
+            socklen_t(MemoryLayout<timeval>.size)
+        )
+    }
+
+    /// Write the full response buffer, retrying on EINTR and handling partial
+    /// writes. Returns false on EPIPE / peer disconnect / error without crashing.
+    private static func writeAll(_ descriptor: Int32, _ payload: Data) -> Bool {
+        payload.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return false }
+            var totalWritten = 0
+            while totalWritten < rawBuffer.count {
+                let written = Darwin.write(
+                    descriptor,
+                    base.advanced(by: totalWritten),
+                    rawBuffer.count - totalWritten
+                )
+                if written > 0 {
+                    totalWritten += written
+                    continue
+                }
+                if written < 0 && errno == EINTR {
+                    continue
+                }
+                // EPIPE, ECONNRESET, EAGAIN (timeout), EBADF: client went away.
+                return false
+            }
+            return true
         }
     }
 
@@ -203,7 +387,29 @@ final class InputGateway {
             guard !identifier.isEmpty, !operation.isEmpty else {
                 throw InputGatewayError.invalidRequest("Request requires id and operation")
             }
-            let detail = try execute(operation: operation, request: request)
+            if let expectedToken = authToken {
+                let provided = request["token"] as? String ?? ""
+                guard Self.constantTimeEqual(provided, expectedToken) else {
+                    throw InputGatewayError.unauthorized
+                }
+            }
+
+            let detail: String?
+            switch operation {
+            case "ping":
+                detail = nil
+            case "focus_input":
+                // Runs on the concurrent ioQueue so slow AX trees never block keystrokes.
+                detail = try InputFocus.focusFrontmostInput()
+            case "run_script":
+                // Runs on the concurrent ioQueue so wait=true scripts never block keystrokes.
+                detail = try executeScript(request: request)
+            default:
+                detail = try keyQueue.sync {
+                    try self.executeKeyOperation(operation: operation, request: request)
+                }
+            }
+
             var response: [String: Any] = ["id": identifier, "operation": operation, "ok": true]
             if let detail { response["detail"] = detail }
             return response
@@ -212,52 +418,65 @@ final class InputGateway {
         }
     }
 
-    @discardableResult
-    private func execute(operation: String, request: [String: Any]) throws -> String? {
-        switch operation {
-        case "ping": return nil
-        case "focus_input":
-            return try InputFocus.focusFrontmostInput()
-        case "run_script":
-            guard let scriptID = request["script_id"] as? String, !scriptID.isEmpty else {
-                throw InputGatewayError.invalidRequest("run_script requires script_id")
-            }
-            guard let rawKind = request["kind"] as? String,
-                  let kind = CustomScriptKind(rawValue: rawKind) else {
-                throw InputGatewayError.invalidRequest("run_script requires valid kind")
-            }
-            guard let content = request["content"] as? String,
-                  !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw InputGatewayError.invalidRequest("run_script requires content")
-            }
-            let timeoutMs = request["timeout_ms"] as? Int ?? 5000
-            if (request["wait"] as? Bool) == true {
-                let result = ScriptRunner.shared.runAndWait(
-                    scriptID: scriptID,
-                    kind: kind,
-                    content: content,
-                    timeoutMs: timeoutMs
-                )
-                guard result.ok else {
-                    throw InputGatewayError.invalidRequest(result.summary)
-                }
-                return result.summary
-            }
-            return ScriptRunner.shared.trigger(
+    private static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
+    private func executeScript(request: [String: Any]) throws -> String {
+        guard let scriptID = request["script_id"] as? String, !scriptID.isEmpty else {
+            throw InputGatewayError.invalidRequest("run_script requires script_id")
+        }
+        guard let rawKind = request["kind"] as? String,
+              let kind = CustomScriptKind(rawValue: rawKind) else {
+            throw InputGatewayError.invalidRequest("run_script requires valid kind")
+        }
+        guard let content = request["content"] as? String,
+              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw InputGatewayError.invalidRequest("run_script requires content")
+        }
+        let timeoutMs = request["timeout_ms"] as? Int ?? 5000
+        if (request["wait"] as? Bool) == true {
+            let result = ScriptRunner.shared.runAndWait(
                 scriptID: scriptID,
                 kind: kind,
                 content: content,
                 timeoutMs: timeoutMs
             )
-        case "press": try press(requiredKey(request))
-        case "release": try release(requiredKey(request))
+            guard result.ok else {
+                throw InputGatewayError.invalidRequest(result.summary)
+            }
+            return result.summary
+        }
+        return ScriptRunner.shared.trigger(
+            scriptID: scriptID,
+            kind: kind,
+            content: content,
+            timeoutMs: timeoutMs
+        )
+    }
+
+    @discardableResult
+    private func executeKeyOperation(operation: String, request: [String: Any]) throws -> String? {
+        switch operation {
+        case "press":
+            try press(requiredKey(request))
+        case "release":
+            try release(requiredKey(request))
         case "tap":
             let key = try requiredKey(request)
+            let durationUs = try validatedDurationMicros(request["duration_ms"], field: "duration_ms", defaultMs: 20)
             stateLock.lock(); let wasHeld = heldKeys.contains(key); stateLock.unlock()
             do {
                 if wasHeld { try emitter.setKey(key, down: false) }
                 try emitter.setKey(key, down: true)
-                usleep(useconds_t(max(1, request["duration_ms"] as? Int ?? 20) * 1000))
+                usleep(durationUs)
                 try emitter.setKey(key, down: false)
                 if wasHeld { try emitter.setKey(key, down: true) }
             } catch {
@@ -266,10 +485,18 @@ final class InputGateway {
                 throw error
             }
         case "combination":
-            guard let keys = request["keys"] as? [String], !keys.isEmpty else {
+            guard let rawKeys = request["keys"] as? [String], !rawKeys.isEmpty else {
                 throw InputGatewayError.invalidRequest("combination requires keys")
             }
-            stateLock.lock(); let heldInCombination = keys.filter { heldKeys.contains($0.lowercased()) }; stateLock.unlock()
+            let keys = rawKeys.map { KeyboardKeyCatalog.normalize($0) }
+            guard keys.allSatisfy({ !$0.isEmpty }) else {
+                throw InputGatewayError.invalidRequest("combination contains empty key")
+            }
+            let holdUs = try validatedDurationMicros(request["hold_ms"], field: "hold_ms", defaultMs: 50)
+            stateLock.lock()
+            var seenHeld = Set<String>()
+            let heldInCombination = keys.filter { heldKeys.contains($0) && seenHeld.insert($0).inserted }
+            stateLock.unlock()
             var pressedKeys: [String] = []
             let comboFlags = keys.reduce(into: CGEventFlags()) { flags, key in
                 if let flag = KeyboardKeyCatalog.modifierFlag(for: key) { flags.insert(flag) }
@@ -281,7 +508,7 @@ final class InputGateway {
                     pressedKeys.append(key)
                     usleep(10_000)
                 }
-                usleep(useconds_t(max(1, request["hold_ms"] as? Int ?? 50) * 1000))
+                usleep(holdUs)
                 for key in pressedKeys.reversed() {
                     // Released modifiers stop being named on the keys after them.
                     try emitter.setKey(key, down: false, adding: KeyboardKeyCatalog.modifierFlag(for: key) == nil ? comboFlags : [])
@@ -294,19 +521,67 @@ final class InputGateway {
                 throw error
             }
         case "type_text":
-            guard let text = request["text"] as? String else { throw InputGatewayError.invalidRequest("type_text requires text") }
+            guard let text = request["text"] as? String else {
+                throw InputGatewayError.invalidRequest("type_text requires text")
+            }
             try emitter.typeText(text)
         case "release_all":
-            stateLock.lock(); let keys = heldKeys; heldKeys.removeAll(); stateLock.unlock()
-            for key in keys { try emitter.setKey(key, down: false) }
-        default: throw InputGatewayError.invalidRequest("Unsupported operation: \(operation)")
+            let failed = releaseAllHeldKeysOnKeyQueue()
+            if !failed.isEmpty {
+                throw InputGatewayError.invalidRequest("Failed to release keys: \(failed.joined(separator: ", "))")
+            }
+        default:
+            throw InputGatewayError.invalidRequest("Unsupported operation: \(operation)")
         }
         return nil
     }
 
+    /// Best-effort release of every held key. Only removes a key from `heldKeys`
+    /// once `setKey(key, down: false)` succeeds so a partial failure never loses
+    /// track of remaining pressed keys.
+    private func releaseAllHeldKeysOnKeyQueue() -> [String] {
+        stateLock.lock()
+        let keys = Array(heldKeys).sorted()
+        stateLock.unlock()
+
+        var failed: [String] = []
+        for key in keys {
+            do {
+                try emitter.setKey(key, down: false)
+                stateLock.lock()
+                heldKeys.remove(key)
+                stateLock.unlock()
+            } catch {
+                failed.append(key)
+            }
+        }
+        return failed
+    }
+
+    private func validatedDurationMicros(_ raw: Any?, field: String, defaultMs: Int) throws -> useconds_t {
+        guard let raw, !(raw is NSNull) else {
+            return useconds_t(defaultMs * 1000)
+        }
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            throw InputGatewayError.invalidRequest("\(field) must be an integer")
+        }
+        let value = number.doubleValue
+        guard value.isFinite, value >= 0, value <= Double(Self.maxDurationMs) else {
+            throw InputGatewayError.invalidRequest("\(field) out of range (1...\(Self.maxDurationMs))")
+        }
+        let clampedMs = max(1, Int(value.rounded()))
+        return useconds_t(clampedMs * 1000)
+    }
+
     private func requiredKey(_ request: [String: Any]) throws -> String {
-        guard let key = request["key"] as? String, !key.isEmpty else { throw InputGatewayError.invalidRequest("operation requires key") }
-        return key.lowercased()
+        guard let raw = request["key"] as? String else {
+            throw InputGatewayError.invalidRequest("operation requires key")
+        }
+        let key = KeyboardKeyCatalog.normalize(raw)
+        guard !key.isEmpty else {
+            throw InputGatewayError.invalidRequest("operation requires key")
+        }
+        return key
     }
 
     private func press(_ key: String) throws {
@@ -324,10 +599,4 @@ final class InputGateway {
             catch { stateLock.lock(); heldKeys.insert(key); stateLock.unlock(); throw error }
         }
     }
-}
-
-private func + (lhs: Data, rhs: Data) -> Data {
-    var value = lhs
-    value.append(rhs)
-    return value
 }

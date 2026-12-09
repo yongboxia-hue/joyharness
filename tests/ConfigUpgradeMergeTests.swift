@@ -127,6 +127,76 @@ enum ConfigUpgradeMergeTests {
         check((mergedScripts["idle_sleep_imu_enabled"] as? Bool) == true, "new sleep IMU default is added on upgrade")
         check((mergedScripts["idle_sleep_buzz_enabled"] as? Bool) == true, "new sleep buzz default is added on upgrade")
 
+        // Switching a button's action type (e.g. short_long -> passthrough) must
+        // stay atomic instead of producing a hybrid dict with stray short/long keys.
+        let splitBaseline = withButton(baseline, "A", [
+            "action": "short_long",
+            "short": ["keys": ["enter"]],
+            "long": ["keys": ["shift", "enter"]]
+        ])
+        let splitIncoming = withButton(incoming, "A", [
+            "action": "short_long",
+            "short": ["keys": ["enter"]],
+            "long": ["keys": ["cmd", "enter"]]
+        ])
+        let userSimplifiedA = withButton(splitBaseline, "A", ["action": "passthrough", "keys": ["space"]])
+        let mergedA = buttons(ConfigMerge.merge(installed: userSimplifiedA, incoming: splitIncoming, baseline: splitBaseline))["A"] as? [String: Any]
+        check(mergedA?["action"] as? String == "passthrough" && mergedA?["short"] == nil && mergedA?["long"] == nil,
+              "changing action type stays atomic with no stray gesture slots", describe(mergedA))
+
+        // Removing an optional slot from multi_trigger must not resurrect on upgrade.
+        let mtBaseline = withButton(baseline, "SL", [
+            "action": "multi_trigger",
+            "tap": ["keys": ["cmd", "l"]],
+            "double": ["keys": ["cmd", "shift", "l"]],
+            "hold": ["keys": ["cmd", "k"]]
+        ])
+        let mtIncoming = withButton(incoming, "SL", [
+            "action": "multi_trigger",
+            "tap": ["keys": ["cmd", "l"]],
+            "double": ["keys": ["cmd", "shift", "l"]],
+            "hold": ["keys": ["cmd", "p"]]
+        ])
+        let userDroppedDouble = withButton(mtBaseline, "SL", [
+            "action": "multi_trigger",
+            "tap": ["keys": ["cmd", "l"]],
+            "hold": ["keys": ["cmd", "k"]]
+        ])
+        let mergedSL = buttons(ConfigMerge.merge(installed: userDroppedDouble, incoming: mtIncoming, baseline: mtBaseline))["SL"] as? [String: Any]
+        check(mergedSL?["double"] == nil, "deleted optional multi_trigger slot is not resurrected", describe(mergedSL))
+
+        // Seeded property checks: 100 random user edit sets preserve every edit and are idempotent.
+        var rng: UInt64 = 0x2026120955AA1122
+        func nextBit() -> Bool {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return ((rng >> 40) & 1) == 1
+        }
+        let keysToFuzz = ["ZR", "RStick", "B"]
+        var propOK = true
+        for round in 0..<100 {
+            var inst = baseline
+            var edited: [String: [String: Any]] = [:]
+            for name in keysToFuzz where nextBit() {
+                let custom: [String: Any] = nextBit()
+                    ? ["action": "passthrough", "keys": ["f\((round % 12) + 1)"]]
+                    : ["action": "disabled"]
+                inst = withButton(inst, name, custom)
+                edited[name] = custom
+            }
+            let first = ConfigMerge.merge(installed: inst, incoming: incoming, baseline: baseline)
+            let second = ConfigMerge.merge(installed: first, incoming: incoming, baseline: incoming)
+            if describe(first) != describe(second) { propOK = false; break }
+            let outBtns = buttons(first)
+            for (name, val) in edited {
+                if describe(outBtns[name]) != describe(val) { propOK = false; break }
+            }
+            for name in keysToFuzz where edited[name] == nil {
+                if describe(outBtns[name]) != describe(buttons(incoming)[name]) { propOK = false; break }
+            }
+            if !propOK { break }
+        }
+        check(propOK, "100 randomized three-way merges preserve user edits, upgrade untouched keys, and are idempotent")
+
         print("")
         if failures.isEmpty {
             print("Config upgrade merge tests passed (\(checks) checks).")

@@ -2,49 +2,65 @@
 
 All real key synthesis happens on the Swift side (InputGateway.swift,
 CoreGraphicsKeyboardEmitter), reached over the local Unix socket set up by
-NativeInputClient. Every current entry point that actually sends keys sets
-JOYHARNESS_INPUT_BACKEND=native / JOYHARNESS_NATIVE_INPUT_SOCKET before
-starting (RuntimeManager.swift's bundled executable in production, or
-scripts/start-joyharness.sh for a Preview build's manual "启动服务").
+NativeInputClient.
 
-is_valid_key() is a pure string check used by config_loader's validation
-and deliberately does not require the native client to be configured --
-callers like `--list-controls` only need to validate config shape, not
-actually send input. Everything that DOES send input goes through
-_native_client() below, which raises clearly (once, when actually needed)
-rather than silently falling back to a separate, unmaintained
-keyboard-synthesis implementation.
-
-Provides press/release/tap/combination operations with state tracking
-to prevent double-press and ensure cleanup.
+Thread-safe and reference-counted: when both left and right Joy-Cons (or two
+mappings on one controller) hold the same modifier key, the key stays down
+until the last holder releases it. `tap` and `send_combination` execute as a
+single gateway transaction (no duplicate client-side release/press round-trips).
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 
 from .native_input_client import NativeInputClient
 
 logger = logging.getLogger(__name__)
 
+_KEY_ALIASES: dict[str, str] = {
+    "command": "cmd",
+    "cmd_l": "cmd",
+    "windows": "cmd",
+    "win": "cmd",
+    "super": "cmd",
+    "control": "ctrl",
+    "ctrl_l": "ctrl",
+    "option": "alt",
+    "alt_l": "alt",
+    "return": "enter",
+    "esc": "escape",
+    "function": "fn",
+}
+
+_state_lock = threading.RLock()
+_held_counts: dict[str, int] = {}
+# Kept in sync with `_held_counts.keys()` for any diagnostic/test inspection.
 _held_keys: set[str] = set()
 _client_cache: NativeInputClient | None = None
 _client_resolved = False
 
 
+def normalize_key(key_name: str) -> str:
+    lower = key_name.lower().strip()
+    return _KEY_ALIASES.get(lower, lower)
+
+
 def _native_client() -> NativeInputClient:
     global _client_cache, _client_resolved
-    if not _client_resolved:
-        _client_cache = NativeInputClient.from_environment()
-        _client_resolved = True
-    if _client_cache is None:
-        raise RuntimeError(
-            "JoyHarness runtime tried to send a key without the native input "
-            "backend configured. Set JOYHARNESS_INPUT_BACKEND=native and "
-            "JOYHARNESS_NATIVE_INPUT_SOCKET before starting (RuntimeManager.swift "
-            "and scripts/start-joyharness.sh already do this)."
-        )
-    return _client_cache
+    with _state_lock:
+        if not _client_resolved:
+            _client_cache = NativeInputClient.from_environment()
+            _client_resolved = True
+        if _client_cache is None:
+            raise RuntimeError(
+                "JoyHarness runtime tried to send a key without the native input "
+                "backend configured. Set JOYHARNESS_INPUT_BACKEND=native and "
+                "JOYHARNESS_NATIVE_INPUT_SOCKET before starting (RuntimeManager.swift "
+                "and scripts/start-joyharness.sh already do this)."
+            )
+        return _client_cache
 
 
 def is_valid_key(key_name: str) -> bool:
@@ -56,84 +72,82 @@ def is_valid_key(key_name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def press(key: str) -> None:
-    """Hold a key down. No-op if already held."""
-    if key in _held_keys:
-        return
-    try:
-        _native_client().request("press", key=key)
-        _held_keys.add(key)
-        logger.debug("keyboard press: %s", key)
-    except Exception:
-        logger.exception("keyboard press failed: %s", key)
-        raise
+    """Hold a key down. Reference-counted across concurrent holders."""
+    canonical = normalize_key(key)
+    with _state_lock:
+        current = _held_counts.get(canonical, 0)
+        if current > 0:
+            _held_counts[canonical] = current + 1
+            return
+        try:
+            _native_client().request("press", key=canonical)
+            _held_counts[canonical] = 1
+            _held_keys.add(canonical)
+            logger.debug("keyboard press: %s", canonical)
+        except Exception:
+            logger.exception("keyboard press failed: %s", canonical)
+            raise
 
 
 def release(key: str) -> None:
-    """Release a held key. No-op if not currently held."""
-    if key not in _held_keys:
-        return
-    try:
-        _native_client().request("release", key=key)
-        _held_keys.discard(key)
-        logger.debug("keyboard release: %s", key)
-    except Exception:
-        logger.exception("keyboard release failed: %s", key)
-        raise
+    """Release one hold on a key; sends key-up when the last holder releases."""
+    canonical = normalize_key(key)
+    with _state_lock:
+        current = _held_counts.get(canonical, 0)
+        if current <= 0:
+            return
+        if current > 1:
+            _held_counts[canonical] = current - 1
+            return
+        try:
+            _native_client().request("release", key=canonical)
+            _held_counts.pop(canonical, None)
+            _held_keys.discard(canonical)
+            logger.debug("keyboard release: %s", canonical)
+        except Exception:
+            logger.exception("keyboard release failed: %s", canonical)
+            raise
 
 
 def tap(key: str, duration: float = 0.02) -> None:
-    """Press and release a key immediately.
+    """Press and release a key in a single native gateway transaction.
 
-    If the key is currently held (tracked in _held_keys), temporarily
-    release it, re-tap, then restore the held state.
+    InputGateway already temporarily releases and restores any matching held
+    key atomically, saving two extra IPC round-trips and preventing stuck state
+    if an intermediate request fails.
     """
-    was_held = key in _held_keys
-    if was_held:
-        _native_client().request("release", key=key)
-        _held_keys.discard(key)
-
-    try:
-        _native_client().request("tap", key=key, duration_ms=max(1, round(duration * 1000)))
-    except Exception:
-        logger.exception("keyboard tap failed: %s", key)
-        raise
-
-    if was_held:
-        _native_client().request("press", key=key)
-        _held_keys.add(key)
-
-    logger.debug("keyboard tap: %s", key)
+    canonical = normalize_key(key)
+    with _state_lock:
+        try:
+            _native_client().request(
+                "tap",
+                key=canonical,
+                duration_ms=max(1, min(10_000, round(duration * 1000))),
+            )
+        except Exception:
+            logger.exception("keyboard tap failed: %s", canonical)
+            raise
+    logger.debug("keyboard tap: %s", canonical)
 
 
 def send_combination(keys: list[str], hold: float = 0.05) -> None:
     """Press multiple keys simultaneously, then release in reverse order.
 
-    Example: send_combination(["ctrl", "c"]) -> Ctrl+C
-
-    Keys that are currently held via press() are temporarily released,
-    then restored after the combination completes.
-
-    Args:
-        keys: Key names in press order.
-        hold: Duration to hold all keys before releasing (seconds).
+    Executed as a single transaction in InputGateway, which handles held-key
+    suspension and restoration atomically.
     """
-    held_in_combo = [k for k in keys if k in _held_keys]
-    client = _native_client()
-    for k in held_in_combo:
-        client.request("release", key=k)
-        _held_keys.discard(k)
-
-    try:
-        client.request("combination", keys=keys, hold_ms=max(1, round(hold * 1000)))
-    except Exception:
-        logger.exception("keyboard combination failed: %s", "+".join(keys))
-        raise
-
-    for k in held_in_combo:
-        client.request("press", key=k)
-        _held_keys.add(k)
-
-    logger.debug("keyboard combination: %s", "+".join(keys))
+    canonical_keys = [normalize_key(k) for k in keys]
+    with _state_lock:
+        try:
+            _native_client().request(
+                "combination",
+                keys=canonical_keys,
+                hold_ms=max(1, min(10_000, round(hold * 1000))),
+            )
+        except Exception:
+            logger.exception("keyboard combination failed: %s", "+".join(canonical_keys))
+            raise
+    logger.debug("keyboard combination: %s", "+".join(canonical_keys))
 
 
 def focus_input() -> None:
@@ -169,7 +183,7 @@ def run_script(
             script_id=script_id,
             kind=kind,
             content=content,
-            timeout_ms=max(500, round(float(timeout_seconds) * 1000)),
+            timeout_ms=max(500, min(60_000, round(float(timeout_seconds) * 1000))),
         )
         logger.info("run script [%s] → %s", script_id, result.get("detail", "started"))
     except Exception as error:
@@ -177,20 +191,44 @@ def run_script(
 
 
 def release_all() -> None:
-    """Release every currently held key. Used for cleanup on exit or disconnect."""
-    if _held_keys:
-        _native_client().request("release_all")
-    _held_keys.clear()
+    """Release every currently held key on the native gateway.
+
+    Always notifies the gateway when configured, even if local `_held_keys` is
+    empty, because a previous `press` could have succeeded on Swift before its
+    acknowledgement timed out.
+    """
+    with _state_lock:
+        had_local = bool(_held_counts or _held_keys)
+        _held_counts.clear()
+        _held_keys.clear()
+        try:
+            if not _client_resolved:
+                client = NativeInputClient.from_environment()
+                if client is None:
+                    return
+            else:
+                client = _client_cache
+                if client is None:
+                    return
+            client.request("release_all")
+        except Exception:
+            if had_local:
+                logger.warning("keyboard release_all failed", exc_info=True)
+            else:
+                logger.debug("keyboard release_all skipped/failed", exc_info=True)
 
 
 def is_held(key: str) -> bool:
     """Check if a key is currently being held."""
-    return key in _held_keys
+    canonical = normalize_key(key)
+    with _state_lock:
+        return _held_counts.get(canonical, 0) > 0
 
 
 def type_text(text: str) -> None:
     """Type a string."""
-    _native_client().request("type_text", text=text)
+    with _state_lock:
+        _native_client().request("type_text", text=text)
     logger.debug("typed: %s", text)
 
 

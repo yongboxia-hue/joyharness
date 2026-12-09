@@ -35,6 +35,16 @@ enum ConfigMerge {
 
             if let installedDictionary = installedValue as? [String: Any],
                let incomingDictionary = incomingValue as? [String: Any] {
+                // Treat a button/stick mapping (a dict carrying an "action") as
+                // one atomic user choice: recursing into it would mix slots
+                // from different action types (e.g. short_long + passthrough)
+                // or resurrect an optional gesture slot the user deleted.
+                if installedDictionary["action"] is String || incomingDictionary["action"] is String {
+                    if let baselineValue, equal(installedDictionary, baselineValue) {
+                        result[key] = incomingDictionary
+                    }
+                    continue
+                }
                 result[key] = merge(
                     installed: installedDictionary,
                     incoming: incomingDictionary,

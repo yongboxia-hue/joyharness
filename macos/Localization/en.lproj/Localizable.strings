@@ -281,6 +281,7 @@
 "去授权" = "Grant Permission";
 "打开主窗口" = "Open JoyHarness";
 "重新找一次手柄" = "Look for Controllers Again";
+"释放所有按键" = "Release Stuck Keys";
 "%@：电量 %lld/4 · 充电中" = "%1$@: battery %2$lld/4 · charging";
 "%@：电量 %lld/4" = "%1$@: battery %2$lld/4";
 "%@：已连接，电量读取中" = "%@: connected, reading battery";
@@ -358,6 +359,7 @@
 "执行成功。" = "Finished successfully.";
 "执行失败（退出码 %d）。" = "Failed (exit code %d).";
 "这个脚本正在运行中，请稍等。" = "This script is already running. Give it a moment.";
+"同时运行的脚本太多，请稍等。" = "Too many scripts are running right now. Give it a moment.";
 "找不到脚本文件：%@" = "Script file not found: %@";
 
 "请给脚本起一个名字。" = "Give this script a name.";

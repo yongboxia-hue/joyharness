@@ -12,7 +12,7 @@ BUILD_CONFIGURATION="${JOYHARNESS_BUILD_CONFIGURATION:-debug}"
 # CHANGELOG.md -- verify-native-ui-contract.py asserts that. Building exactly
 # the way a hand-maintained doc once stamped 0.2.0 onto a 0.1.0 tree, so the
 # 关于 page and the changelog disagreed about what the user was running.
-VERSION="${JOYHARNESS_VERSION:-0.2.4}"
+VERSION="${JOYHARNESS_VERSION:-0.2.5}"
 
 if [ "$BUILD_FLAVOR" = "production" ]; then
   APP_NAME="JoyHarness"
@@ -238,6 +238,11 @@ if [ "$BUILD_FLAVOR" = "production" ]; then
     local arch="$1" path="${JOYHARNESS_RUNTIME_TEMPLATE//\{arch\}/$1}"
     echo "$RESOURCE_DIR/$(dirname "$path")"
   }
+  host_actual="$(lipo -archs "$BUNDLED_RUNTIME/JoyHarnessRuntime" | tr -d ' ')"
+  if [ "$host_actual" != "$HOST_ARCH" ]; then
+    echo "Runtime at $BUNDLED_RUNTIME is $host_actual, expected $HOST_ARCH" >&2
+    exit 1
+  fi
   mkdir -p "$(runtime_dir_for_arch "$HOST_ARCH")"
   ditto "$BUNDLED_RUNTIME" "$(runtime_dir_for_arch "$HOST_ARCH")"
 
@@ -345,6 +350,8 @@ cat > "$APP_PATH/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>
+  <true/>
+  <key>NSAppSleepDisabled</key>
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>

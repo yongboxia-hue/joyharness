@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -96,27 +97,23 @@ def get_profile(config: dict, mode: str) -> dict:
         ) from None
 
 
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def validate_config(config: dict) -> list[str]:
     """Validate configuration and return list of error strings.
 
     Empty list means valid configuration.
-
-    Checks:
-    - Deadzone is within [0.0, 0.99]
-    - Stick mode is "4dir" or "8dir"
-    - Every action type is valid
-    - Every key name is recognized by the keyboard library
-    - Both side profiles exist and are *complete*: every button and the
-      four stick directions are declared. Completeness is what makes the
-      file the single source of truth -- an absent entry used to be
-      silently filled in from a compiled-in default, so the app ran
-      mappings the editor never showed.
     """
+    if not isinstance(config, dict):
+        return [f"Config root must be a JSON object, got {type(config).__name__}"]
+
     errors: list[str] = []
 
     # Top-level validation
     deadzone = config.get("deadzone", 0.15)
-    if not isinstance(deadzone, (int, float)) or not (0.0 <= deadzone < 1.0):
+    if not _is_finite_number(deadzone) or not (0.0 <= deadzone < 1.0):
         errors.append(f"deadzone must be between 0.0 and 0.99, got {deadzone}")
 
     stick_mode = config.get("stick_mode", "4dir")
@@ -124,10 +121,10 @@ def validate_config(config: dict) -> list[str]:
         errors.append(f"stick_mode must be '4dir' or '8dir', got '{stick_mode}'")
 
     idle_sleep = config.get("idle_sleep_minutes", 0)
-    if not isinstance(idle_sleep, (int, float)) or isinstance(idle_sleep, bool) or idle_sleep < 0:
-        errors.append(f"idle_sleep_minutes must be 0 or a positive number, got {idle_sleep}")
+    if not _is_finite_number(idle_sleep) or not (0.0 <= idle_sleep <= 1440.0):
+        errors.append(f"idle_sleep_minutes must be between 0 and 1440, got {idle_sleep}")
 
-    for flag_name in ("idle_sleep_imu_enabled", "idle_sleep_buzz_enabled"):
+    for flag_name in ("idle_sleep_imu_enabled", "idle_sleep_buzz_enabled", "stick_enabled"):
         if flag_name in config and not isinstance(config[flag_name], bool):
             errors.append(f"{flag_name} must be a boolean, got {config[flag_name]!r}")
 
@@ -143,17 +140,23 @@ def validate_config(config: dict) -> list[str]:
                     valid_script_ids.add(script_id)
 
     poll_interval = config.get("poll_interval", 0.01)
-    if not isinstance(poll_interval, (int, float)) or poll_interval <= 0:
-        errors.append(f"poll_interval must be a positive number, got {poll_interval}")
+    if not _is_finite_number(poll_interval) or not (0.0 < poll_interval <= 1.0):
+        errors.append(f"poll_interval must be a positive number (<= 1.0), got {poll_interval}")
 
     double_tap_timeout = config.get("double_tap_timeout", 0.35)
-    if not isinstance(double_tap_timeout, (int, float)) or double_tap_timeout <= 0:
-        errors.append(f"double_tap_timeout must be a positive number, got {double_tap_timeout}")
+    if not _is_finite_number(double_tap_timeout) or not (0.0 < double_tap_timeout <= 10.0):
+        errors.append(f"double_tap_timeout must be a positive number (<= 10.0), got {double_tap_timeout}")
 
     long_press_threshold = config.get("long_press_threshold", DEFAULT_LONG_PRESS_THRESHOLD)
-    if not isinstance(long_press_threshold, (int, float)) or long_press_threshold <= 0:
+    if not _is_finite_number(long_press_threshold) or not (0.0 < long_press_threshold <= 10.0):
         errors.append(
-            f"long_press_threshold must be a positive number, got {long_press_threshold}"
+            f"long_press_threshold must be a positive number (<= 10.0), got {long_press_threshold}"
+        )
+
+    app_switch_timeout = config.get("app_switch_mode_timeout", 3.0)
+    if not _is_finite_number(app_switch_timeout) or not (0.0 < app_switch_timeout <= 60.0):
+        errors.append(
+            f"app_switch_mode_timeout must be a positive number (<= 60.0), got {app_switch_timeout}"
         )
 
     profiles = config.get("profiles")
@@ -168,9 +171,18 @@ def validate_config(config: dict) -> list[str]:
             continue
 
         btn_names = set(BUTTON_NAMES_BY_MODE.get(mode, BUTTON_NAMES).values())
-        mappings = profile.get("mappings", {})
-        buttons = mappings.get("buttons", {})
-        sticks = mappings.get("stick_directions", {})
+        mappings = profile.get("mappings")
+        if not isinstance(mappings, dict):
+            errors.append(f"[{mode}] 'mappings' must be an object")
+            continue
+        buttons = mappings.get("buttons")
+        if not isinstance(buttons, dict):
+            errors.append(f"[{mode}] 'mappings.buttons' must be an object")
+            buttons = {}
+        sticks = mappings.get("stick_directions")
+        if not isinstance(sticks, dict):
+            errors.append(f"[{mode}] 'mappings.stick_directions' must be an object")
+            sticks = {}
 
         for missing in sorted(btn_names - set(buttons)):
             errors.append(f"[{mode}] Missing mapping for button '{missing}'")
@@ -223,11 +235,7 @@ def _validate_script_definition(script_id, definition) -> list[str]:
     if not isinstance(content, str) or not content.strip():
         errors.append(f"scripts.{script_id}.content must be a non-empty string")
     timeout = definition.get("timeout_seconds", 5)
-    if (
-        not isinstance(timeout, (int, float))
-        or isinstance(timeout, bool)
-        or not (0 < timeout <= 60)
-    ):
+    if not _is_finite_number(timeout) or not (0 < timeout <= 60):
         errors.append(f"scripts.{script_id}.timeout_seconds must be in (0, 60], got {timeout!r}")
     return errors
 
@@ -285,8 +293,12 @@ def _validate_mapping_entry(
         # Absent means "use the profile's long_press_threshold"; only a button
         # that deliberately differs carries its own number.
         threshold = mapping.get("threshold", DEFAULT_LONG_PRESS_THRESHOLD)
-        if not isinstance(threshold, (int, float)) or threshold <= 0:
-            errors.append(f"'{name}' threshold must be a positive number, got {threshold}")
+        if not _is_finite_number(threshold) or not (0.0 < threshold <= 10.0):
+            errors.append(f"'{name}' threshold must be a positive number (<= 10.0), got {threshold}")
+        if "timeout" in mapping:
+            slot_timeout = mapping["timeout"]
+            if not _is_finite_number(slot_timeout) or not (0.0 < slot_timeout <= 10.0):
+                errors.append(f"'{name}' timeout must be a positive number (<= 10.0), got {slot_timeout}")
         slots = GESTURE_SLOTS[action]
         if not any(isinstance(mapping.get(slot), dict) for slot in slots):
             errors.append(f"'{name}' action '{action}' needs at least one of: {', '.join(slots)}")

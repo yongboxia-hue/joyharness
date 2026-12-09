@@ -310,9 +310,15 @@ final class AppState: ObservableObject {
         imageResource(named: "JoyHarnessAppIcon")
     }
 
+    private var lastStatusFileSignature: (mtime: TimeInterval, size: Int)?
+    private static var imageCache: [String: NSImage] = [:]
+
     func imageResource(named name: String) -> NSImage? {
-        guard let path = Bundle.main.path(forResource: name, ofType: "png") else { return nil }
-        return NSImage(contentsOfFile: path)
+        if let cached = Self.imageCache[name] { return cached }
+        guard let path = Bundle.main.path(forResource: name, ofType: "png"),
+              let image = NSImage(contentsOfFile: path) else { return nil }
+        Self.imageCache[name] = image
+        return image
     }
 
     /// Polled once a second by `refreshTimer`. Only writes to `@Published`
@@ -336,36 +342,63 @@ final class AppState: ObservableObject {
 
     func refreshStatus() {
         let statusURL = ipcURL.appendingPathComponent("status.json")
-        let writtenAt = (try? statusURL.resourceValues(forKeys: [.contentModificationDateKey]))?
-            .contentModificationDate
+        let values = try? statusURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let writtenAt = values?.contentModificationDate
         let stale = writtenAt.map { Date().timeIntervalSince($0) > Self.statusFreshness } ?? true
 
-        // A file that exists and is fresh but will not parse is not the same
-        // thing as a service that is not running, and reporting it as one sent
-        // the user to the restart button for a runtime that was alive. Say so
-        // instead, once, so the next diagnostic package carries the reason.
-        if !stale,
-           let data = try? Data(contentsOf: statusURL),
-           (try? JSONSerialization.jsonObject(with: data)) == nil {
-            if !hasReportedUnreadableStatus {
-                hasReportedUnreadableStatus = true
-                NSLog("JoyHarness: status.json is fresh but unreadable (\(data.count) bytes)")
-                lastError = String(localized: "JoyHarness 读不到自己的状态。退出再打开一次，通常就好了。")
-            }
-        } else if hasReportedUnreadableStatus {
-            hasReportedUnreadableStatus = false
-        }
-
-        guard
-            !stale,
-            let data = try? Data(contentsOf: statusURL),
-            let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
+        if stale {
+            lastStatusFileSignature = nil
+            if hasReportedUnreadableStatus { hasReportedUnreadableStatus = false }
             if serviceRunning { serviceRunning = false }
             if leftController != ControllerStatus() { leftController = ControllerStatus() }
             if rightController != ControllerStatus() { rightController = ControllerStatus() }
             if connectionMode != "none" { connectionMode = "none" }
             return
+        }
+
+        // Skip re-reading and re-parsing identical files while idle.
+        if let mtime = writtenAt?.timeIntervalSinceReferenceDate,
+           let size = values?.fileSize,
+           let previous = lastStatusFileSignature,
+           previous.mtime == mtime, previous.size == size,
+           !hasReportedUnreadableStatus {
+            return
+        }
+
+        // Single disk read + single JSON parse per changed status snapshot.
+        guard let data = try? Data(contentsOf: statusURL) else {
+            lastStatusFileSignature = nil
+            if hasReportedUnreadableStatus { hasReportedUnreadableStatus = false }
+            if serviceRunning { serviceRunning = false }
+            if leftController != ControllerStatus() { leftController = ControllerStatus() }
+            if rightController != ControllerStatus() { rightController = ControllerStatus() }
+            if connectionMode != "none" { connectionMode = "none" }
+            return
+        }
+
+        guard let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            // A file that exists and is fresh but will not parse is not the same
+            // thing as a service that is not running, and reporting it as one sent
+            // the user to the restart button for a runtime that was alive. Say so
+            // instead, once, so the next diagnostic package carries the reason.
+            lastStatusFileSignature = nil
+            if !hasReportedUnreadableStatus {
+                hasReportedUnreadableStatus = true
+                NSLog("JoyHarness: status.json is fresh but unreadable (\(data.count) bytes)")
+                lastError = String(localized: "JoyHarness 读不到自己的状态。退出再打开一次，通常就好了。")
+            }
+            if serviceRunning { serviceRunning = false }
+            if leftController != ControllerStatus() { leftController = ControllerStatus() }
+            if rightController != ControllerStatus() { rightController = ControllerStatus() }
+            if connectionMode != "none" { connectionMode = "none" }
+            return
+        }
+
+        if hasReportedUnreadableStatus {
+            hasReportedUnreadableStatus = false
+        }
+        if let mtime = writtenAt?.timeIntervalSinceReferenceDate {
+            lastStatusFileSignature = (mtime: mtime, size: data.count)
         }
 
         let running = (payload["running"] as? Bool) ?? false
@@ -512,13 +545,15 @@ final class AppState: ObservableObject {
         let wanted: [String]? = isShowingOnboarding ? currentOnboardingCheck.map { [$0.button] } : nil
         guard wanted != onboardingHeldButtons || (wanted != nil && !onboardingHoldSent) else { return }
         let wasHeld = onboardingHeldButtons != nil || onboardingHoldSent
-        onboardingHeldButtons = wanted
         guard wanted != nil || wasHeld else { return }
-        onboardingHoldSent = wanted != nil
-        enqueueRuntimeCommand { client in
-            // Releasing goes back to the user's own pause, which the runtime
-            // keeps -- so there is nothing to remember here about it.
-            try await client.holdOutput(wanted != nil, allowing: wanted)
+        // Only record confirmed state once the runtime actually accepts hold_output,
+        // so a transient timeout never leaves onboarding hold stuck on exit.
+        enqueueRuntimeCommand { [weak self] client in
+            _ = try await client.holdOutput(wanted != nil, allowing: wanted)
+            await MainActor.run {
+                self?.onboardingHeldButtons = wanted
+                self?.onboardingHoldSent = wanted != nil
+            }
         }
     }
 
@@ -1003,9 +1038,12 @@ final class AppState: ObservableObject {
 
     func testRunScript(_ script: CustomScriptDefinition, completion: @escaping (ScriptRunResult) -> Void) {
         let timeoutMs = max(500, Int(script.timeoutSeconds * 1000))
+        // Share the exact script.id mutex key with controller triggers so
+        // Test Run and a button press cannot run the same script concurrently.
+        let mutexKey = script.id
         Task.detached {
             let result = ScriptRunner.shared.runAndWait(
-                scriptID: "test-\(script.id)",
+                scriptID: mutexKey,
                 kind: script.kind,
                 content: script.content,
                 timeoutMs: timeoutMs

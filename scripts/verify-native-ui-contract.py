@@ -683,6 +683,43 @@ check("record_lifecycle()" in main_src,
       "the runtime no longer records its pid, parent and exit",
       "a killed startup then leaves one log line and no way to tell why it stopped")
 
+# Regression guards for the 2026-10-16 & 2026-12-07/09 SIGPIPE silent exits:
+# a peer closing the Unix socket after a timeout must return EPIPE, never kill
+# JoyHarness.app silently with signal 13, and macOS App Nap must stay disabled.
+app_entry_src = read("macos", "JoyHarnessNative", "JoyHarnessApp.swift")
+gateway_src = read("macos", "JoyHarnessNative", "InputGateway.swift")
+script_runner_src = read("macos", "JoyHarnessNative", "ScriptRunner.swift")
+reader_src = read("src", "side_button_reader.py")
+
+check("signal(SIGPIPE, SIG_IGN)" in app_entry_src,
+      "JoyHarnessApp no longer ignores SIGPIPE at startup",
+      "writing to a timed-out Unix socket or pipe then silently terminates the app with no .ips crash report")
+check("SO_NOSIGPIPE" in gateway_src and "setsockopt(" in gateway_src,
+      "InputGateway no longer sets SO_NOSIGPIPE on accepted client sockets",
+      "a client timing out and closing input.sock kills the native app with SIGPIPE")
+check("beginActivity(" in app_entry_src and ".latencyCritical" in app_entry_src,
+      "JoyHarnessApp no longer disables macOS App Nap via ProcessInfo.beginActivity",
+      "an LSUIElement menu-bar app gets throttled after hours in the background")
+check("<key>NSAppSleepDisabled</key>" in build_script,
+      "Info.plist no longer declares NSAppSleepDisabled",
+      "keep macOS App Nap disabled for the real-time input gateway")
+check("POSIX_SPAWN_SETPGROUP" in script_runner_src and "kill(-pid" in script_runner_src,
+      "ScriptRunner no longer isolates and terminates the full process group on timeout",
+      "background children spawned by timed-out shell scripts survive and pin pipe readers")
+release_fn_match = re.search(r"def _release_all_inputs\(self\).*?(?=\n(?:def |class |\Z))", reader_src, re.S)
+release_fn_code = "\n".join(
+    line for line in (release_fn_match.group(0).splitlines() if release_fn_match else [])
+    if not line.lstrip().startswith("#")
+)
+check(release_fn_match is not None
+      and "cancel_all_inputs" in release_fn_code
+      and "button_up_name(" not in release_fn_code,
+      "RawJoyConReader._release_all_inputs must call cancel_all_inputs, never button_up_name",
+      "calling button_up_name during timeout/disconnect cleanup misfires short-press Enter after a failed long-press")
+check("on run argv" in window_switcher_src,
+      "window_switcher AppleScript fallback no longer parameterizes arguments via on run argv",
+      "interpolating window titles or app names into AppleScript allows command injection")
+
 # --------------------------------------------------------------------------
 if FAILURES:
     print(f"Native UI contract verification FAILED ({len(FAILURES)} of {CHECKS} checks):")

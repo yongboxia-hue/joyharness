@@ -118,6 +118,8 @@ fi
 mkdir -p "$STAGE_DIR"
 ditto "$BUILT_APP" "$STAGE_DIR/$APP_NAME.app"
 cp "$ROOT_DIR/scripts/install-macos.sh" "$STAGE_DIR/install-macos.sh"
+mkdir -p "$STAGE_DIR/lib"
+cp "$ROOT_DIR/scripts/lib/bundle-layout.sh" "$STAGE_DIR/lib/bundle-layout.sh"
 chmod +x "$STAGE_DIR/install-macos.sh"
 ln -s /Applications "$STAGE_DIR/Applications"
 

@@ -1,9 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/bundle-layout.sh
-source "$ROOT_DIR/scripts/lib/bundle-layout.sh"
+if [ -f "$SCRIPT_DIR/lib/bundle-layout.sh" ]; then
+  source "$SCRIPT_DIR/lib/bundle-layout.sh"
+else
+  source "$ROOT_DIR/scripts/lib/bundle-layout.sh"
+fi
 APP_SOURCE="${JOYHARNESS_APP_SOURCE:-$ROOT_DIR/build/macos-swiftui/JoyHarness.app}"
 APP_DESTINATION="${JOYHARNESS_APP_DESTINATION:-/Applications/JoyHarness.app}"
 BACKUP_ROOT="${JOYHARNESS_BACKUP_ROOT:-$HOME/Library/Application Support/JoyHarness/Install Backups}"

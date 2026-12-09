@@ -120,7 +120,7 @@ class KeyMapper:
         self._long_threshold = long_threshold
 
         # Stick mapping enabled (controllable from GUI)
-        self._stick_enabled: bool = True
+        self._stick_enabled: bool = bool(config.get("stick_enabled", True))
         self._paused: bool = False
         # While set, only these buttons do anything. The onboarding key steps
         # need the one key they are teaching to really work -- X really
@@ -153,24 +153,25 @@ class KeyMapper:
 
     def button_down(self, button_index: int) -> None:
         """Handle a button press event."""
-        if self._paused:
-            return
-        mapping = self._button_mappings.get(button_index)
-        if mapping is None:
-            return
-
-        btn_name = _button_label(button_index, self._mode)
-        self._button_down_mapped(button_index, btn_name, mapping)
+        with self._state_lock:
+            if self._paused:
+                return
+            mapping = self._button_mappings.get(button_index)
+            if mapping is None:
+                return
+            btn_name = _button_label(button_index, self._mode)
+            self._button_down_mapped_locked(button_index, btn_name, mapping)
 
     def button_down_name(self, btn_name: str) -> None:
         """Handle a named button press from non-pygame input sources."""
-        if self._paused or not self._button_allowed(btn_name):
-            return
-        mapping = self._button_name_mappings.get(btn_name)
-        if mapping is None:
-            logger.debug("button [%s] ignored: no mapping for mode %s", btn_name, self._mode)
-            return
-        self._button_down_mapped(("raw", btn_name), btn_name, mapping)
+        with self._state_lock:
+            if self._paused or not self._button_allowed(btn_name):
+                return
+            mapping = self._button_name_mappings.get(btn_name)
+            if mapping is None:
+                logger.debug("button [%s] ignored: no mapping for mode %s", btn_name, self._mode)
+                return
+            self._button_down_mapped_locked(("raw", btn_name), btn_name, mapping)
 
     def _button_down_mapped(self, button_index, btn_name: str, mapping: dict) -> None:
         with self._state_lock:
@@ -246,16 +247,18 @@ class KeyMapper:
 
     def button_up(self, button_index: int) -> None:
         """Handle a button release event."""
-        if self._paused:
-            return
-        btn_name = _button_label(button_index, self._mode)
-        self._button_up_mapped(button_index, btn_name)
+        with self._state_lock:
+            if self._paused:
+                return
+            btn_name = _button_label(button_index, self._mode)
+            self._button_up_mapped_locked(button_index, btn_name)
 
     def button_up_name(self, btn_name: str) -> None:
         """Handle a named button release from non-pygame input sources."""
-        if self._paused or not self._button_allowed(btn_name):
-            return
-        self._button_up_mapped(("raw", btn_name), btn_name)
+        with self._state_lock:
+            if self._paused or not self._button_allowed(btn_name):
+                return
+            self._button_up_mapped_locked(("raw", btn_name), btn_name)
 
     def _button_up_mapped(self, button_index, btn_name: str) -> None:
         with self._state_lock:
@@ -286,8 +289,18 @@ class KeyMapper:
             # Nothing to do when the long action already fired -- the short
             # action is only what a *release before the threshold* means.
             if not info["long_done"]:
-                self._execute_inline_action(info["mapping"]["short"], btn_name)
-                logger.debug("short_long UP [%s] → short", btn_name)
+                threshold = info["mapping"].get("threshold", self._long_threshold)
+                if time.monotonic() - info["press_time"] >= threshold:
+                    long_slot = info["mapping"].get("long")
+                    if isinstance(long_slot, dict):
+                        self._execute_inline_action(long_slot, btn_name)
+                        self._buzz()
+                        logger.debug("short_long UP [%s] → late long", btn_name)
+                else:
+                    short_slot = info["mapping"].get("short")
+                    if isinstance(short_slot, dict):
+                        self._execute_inline_action(short_slot, btn_name)
+                        logger.debug("short_long UP [%s] → short", btn_name)
             return
 
         if button_index in self._multi_trigger_pending:
@@ -296,14 +309,26 @@ class KeyMapper:
                 del self._multi_trigger_pending[button_index]
                 return
 
-            info["released"] = True
-            info["release_time"] = time.monotonic()
+            now = time.monotonic()
+            hold_slot = info["mapping"].get("hold")
+            threshold = info["mapping"].get("threshold", self._long_threshold)
+            if isinstance(hold_slot, dict) and now - info["press_time"] >= threshold:
+                del self._multi_trigger_pending[button_index]
+                self._execute_inline_action(hold_slot, btn_name)
+                self._buzz()
+                logger.debug("multi_trigger UP [%s] → late hold", btn_name)
+                return
+
             if info["mapping"].get("double") is None:
+                del self._multi_trigger_pending[button_index]
                 tap_mapping = info["mapping"].get("tap")
-                if tap_mapping:
+                if isinstance(tap_mapping, dict):
                     self._execute_inline_action(tap_mapping, btn_name)
                     logger.debug("multi_trigger UP [%s] → tap", btn_name)
-                del self._multi_trigger_pending[button_index]
+                return
+
+            info["released"] = True
+            info["release_time"] = now
             return
 
         if button_index in self._passthrough:
@@ -339,13 +364,14 @@ class KeyMapper:
         # button feels like the key it stands for. Modifier-only mappings
         # have no `taps` and so never repeat, which is also what a keyboard
         # does with a held ⌥.
-        for info in self._passthrough.values():
+        for info in list(self._passthrough.values()):
             repeat_at = info["repeat_at"]
             if repeat_at is None or now < repeat_at:
                 continue
+            # Advance schedule BEFORE emitting so a failed tap cannot tight-loop.
+            info["repeat_at"] = now + self._repeat_interval
             for key in info["taps"]:
                 keyboard_output.tap(key)
-            info["repeat_at"] = now + self._repeat_interval
 
         for btn_idx in list(self._app_switch_pending.keys()):
             info = self._app_switch_pending[btn_idx]
@@ -359,19 +385,25 @@ class KeyMapper:
                 self._exit_app_switch_mode(confirm=True)
 
         # Delayed single taps waiting to see if a second tap arrives.
+        # Commit state removal BEFORE executing so a gateway failure never
+        # leaves the slot stuck to re-fire repeatedly or trigger on cleanup.
         for btn_idx in list(self._double_tap_pending.keys()):
             info = self._double_tap_pending[btn_idx]
             timeout = info["mapping"].get("timeout", self._double_tap_timeout)
             if now - info["time"] >= timeout:
-                self._execute_inline_action(info["mapping"]["single"], info["btn_name"])
                 del self._double_tap_pending[btn_idx]
+                single_slot = info["mapping"].get("single")
+                if isinstance(single_slot, dict):
+                    self._execute_inline_action(single_slot, info["btn_name"])
 
         for btn_idx in list(self._short_long_pending.keys()):
             info = self._short_long_pending[btn_idx]
             threshold = info["mapping"].get("threshold", self._long_threshold)
             if not info["long_done"] and now - info["press_time"] >= threshold:
-                self._execute_inline_action(info["mapping"]["long"], info["btn_name"])
                 info["long_done"] = True
+                long_slot = info["mapping"].get("long")
+                if isinstance(long_slot, dict):
+                    self._execute_inline_action(long_slot, info["btn_name"])
                 self._buzz()
                 logger.debug("short_long [%s] → long", info["btn_name"])
 
@@ -385,19 +417,21 @@ class KeyMapper:
                 and not info["long_done"]
                 and now - info["press_time"] >= threshold
             ):
-                self._execute_inline_action(mapping["hold"], info["btn_name"])
                 info["long_done"] = True
+                hold_slot = mapping.get("hold")
+                if isinstance(hold_slot, dict):
+                    self._execute_inline_action(hold_slot, info["btn_name"])
                 self._buzz()
                 logger.debug("multi_trigger [%s] → hold", info["btn_name"])
                 continue
 
             timeout = mapping.get("timeout", self._double_tap_timeout)
             if info["released"] and now - info["release_time"] >= timeout:
+                del self._multi_trigger_pending[btn_idx]
                 tap_mapping = mapping.get("tap")
-                if tap_mapping:
+                if isinstance(tap_mapping, dict):
                     self._execute_inline_action(tap_mapping, info["btn_name"])
                     logger.debug("multi_trigger [%s] → delayed tap", info["btn_name"])
-                del self._multi_trigger_pending[btn_idx]
 
         # Stick auto-actions: already activated immediately in stick_direction(), no pending check needed
 
@@ -514,8 +548,14 @@ class KeyMapper:
         with self._state_lock:
             self.release_all()
             self._mode = mode
+            self._long_threshold = config.get("long_press_threshold", DEFAULT_LONG_PRESS_THRESHOLD)
             self._double_tap_timeout = config.get("double_tap_timeout", DEFAULT_DOUBLE_TAP_TIMEOUT)
+            self._app_switch_timeout = config.get("app_switch_mode_timeout", 3.0)
+            self._stick_enabled = bool(config.get("stick_enabled", True))
             self._scripts = dict(config.get("scripts") or {})
+            selected_apps = config.get("selected_apps")
+            if selected_apps:
+                self._window_cycler.app_names = list(selected_apps)
             # Re-read in case the user changed their keyboard repeat rate in
             # System Settings since this process started.
             self._repeat_delay, self._repeat_interval = key_repeat.system_key_repeat()
@@ -540,6 +580,15 @@ class KeyMapper:
                 mode, len(self._button_mappings), len(self._direction_mappings),
             )
 
+    def cancel_all_inputs(self) -> None:
+        """Cancel all pending gestures and release held keys during disconnect
+        or error recovery. Never triggers discrete release actions (such as
+        short-press Enter or quick Cmd+Tab) and never propagates gateway errors.
+        """
+        with self._state_lock:
+            self._release_all_locked()
+        keyboard_output.release_all()
+
     def release_all(self) -> None:
         """Release all currently held keys and cancel pending auto actions."""
         with self._state_lock:
@@ -547,13 +596,27 @@ class KeyMapper:
 
     def _release_all_locked(self) -> None:
         self._ws_button = None
-        self._exit_app_switch_mode(confirm=False)
-        # Release sequences in reverse
+        # Clear every pending gesture table so pausing, disconnecting, or
+        # reloading config can never leave stale timers armed to fire later.
+        self._app_switch_pending.clear()
+        self._screenshot_pending.clear()
+        self._short_long_pending.clear()
+        self._double_tap_pending.clear()
+        self._multi_trigger_pending.clear()
+        self._multi_trigger_ignore_up.clear()
+        try:
+            self._exit_app_switch_mode(confirm=False)
+        except Exception:
+            logger.debug("Error exiting app switch mode during release_all", exc_info=True)
+            self._app_switch_active = False
+            self._app_switch_cmd_held = False
+            self._app_switch_last_input = 0.0
+        # Release passthrough holds individually so one failure never skips the rest.
         for token in list(self._passthrough):
-            self._end_passthrough(token, str(token))
-
-
-        # Release holds
+            try:
+                self._end_passthrough(token, str(token))
+            except Exception:
+                logger.debug("Error releasing passthrough %r during release_all", token, exc_info=True)
 
 
 
@@ -643,37 +706,62 @@ class KeyMapper:
             return
         try:
             if isinstance(cmd, str):
-                subprocess.Popen(cmd, shell=True)
+                proc = subprocess.Popen(cmd, shell=True, start_new_session=True)
             else:
-                subprocess.Popen(list(cmd))
+                proc = subprocess.Popen(list(cmd), start_new_session=True)
+            # Reap asynchronously so legacy `exec` actions never leave zombies.
+            threading.Thread(
+                target=proc.wait,
+                name=f"JoyHarnessExecReap-{proc.pid}",
+                daemon=True,
+            ).start()
             logger.debug("exec [%s] → %s", btn_name, cmd)
         except Exception:
             logger.exception("exec [%s] failed: %s", btn_name, cmd)
 
     def _handle_double_tap_down(self, button_index, btn_name: str, mapping: dict) -> None:
+        now = time.monotonic()
         pending = self._double_tap_pending.pop(button_index, None)
         if pending is not None:
-            self._execute_inline_action(mapping["double"], btn_name)
-            logger.debug("double_tap [%s] → double", btn_name)
-            return
+            timeout = pending["mapping"].get("timeout", self._double_tap_timeout)
+            if now - pending["time"] < timeout:
+                double_slot = mapping.get("double")
+                if isinstance(double_slot, dict):
+                    self._execute_inline_action(double_slot, btn_name)
+                logger.debug("double_tap [%s] → double", btn_name)
+                return
+            # Previous tap already expired before poll() ran: flush single first.
+            single_slot = pending["mapping"].get("single")
+            if isinstance(single_slot, dict):
+                self._execute_inline_action(single_slot, pending["btn_name"])
         self._double_tap_pending[button_index] = {
             "mapping": mapping,
-            "time": time.monotonic(),
+            "time": now,
             "btn_name": btn_name,
         }
         logger.debug("double_tap [%s] waiting", btn_name)
 
     def _handle_multi_trigger_down(self, button_index, btn_name: str, mapping: dict) -> None:
+        now = time.monotonic()
         pending = self._multi_trigger_pending.pop(button_index, None)
         if pending is not None and pending.get("released") and mapping.get("double") is not None:
-            self._execute_inline_action(mapping["double"], btn_name)
-            self._multi_trigger_ignore_up.add(button_index)
-            logger.debug("multi_trigger [%s] → double", btn_name)
-            return
+            timeout = pending["mapping"].get("timeout", self._double_tap_timeout)
+            if now - pending["release_time"] < timeout:
+                # Ignore the upcoming release BEFORE emitting so a gateway error
+                # doesn't also fire the next state on release.
+                self._multi_trigger_ignore_up.add(button_index)
+                double_slot = mapping.get("double")
+                if isinstance(double_slot, dict):
+                    self._execute_inline_action(double_slot, btn_name)
+                logger.debug("multi_trigger [%s] → double", btn_name)
+                return
+            tap_slot = pending["mapping"].get("tap")
+            if isinstance(tap_slot, dict):
+                self._execute_inline_action(tap_slot, pending["btn_name"])
 
         self._multi_trigger_pending[button_index] = {
             "mapping": mapping,
-            "press_time": time.monotonic(),
+            "press_time": now,
             "release_time": 0.0,
             "btn_name": btn_name,
             "released": False,
@@ -686,7 +774,8 @@ class KeyMapper:
 
         Modifiers are pressed and stay pressed until release; the remaining
         key is tapped once now and then re-tapped on the system repeat
-        schedule, which is how a keyboard behaves when you hold ⌘V or ⌫.
+        schedule. Every acquired modifier is rolled back in reverse order if a
+        subsequent press or tap throws, so modifiers never stick down.
         """
         if not keys:
             return
@@ -695,21 +784,26 @@ class KeyMapper:
 
         mods = [k for k in keys if key_repeat.is_modifier(k)]
         taps = [k for k in keys if not key_repeat.is_modifier(k)]
+        pressed_mods: list[str] = []
 
-        for key in mods:
-            keyboard_output.press(key)
-        if mods and taps:
-            # The OS does not report a modifier as active on the very next
-            # event just because its key-down was posted: the ambient state
-            # that carries it through needs a moment to settle. Without this
-            # ⌘Space arrives as a bare space -- the same settle the proven
-            # "combination" path already does between its key-downs.
-            time.sleep(_MODIFIER_SETTLE)
-        for key in taps:
-            keyboard_output.tap(key)
+        try:
+            for key in mods:
+                keyboard_output.press(key)
+                pressed_mods.append(key)
+            if mods and taps:
+                time.sleep(_MODIFIER_SETTLE)
+            for key in taps:
+                keyboard_output.tap(key)
+        except Exception:
+            for key in reversed(pressed_mods):
+                try:
+                    keyboard_output.release(key)
+                except Exception:
+                    logger.debug("rollback release failed for %s", key, exc_info=True)
+            raise
 
         self._passthrough[token] = {
-            "mods": mods,
+            "mods": pressed_mods,
             "taps": taps,
             # Modifier-only mappings simply stay down, so they never repeat.
             "repeat_at": (time.monotonic() + self._repeat_delay) if taps else None,
@@ -721,9 +815,16 @@ class KeyMapper:
         info = self._passthrough.pop(token, None)
         if info is None:
             return
+        first_error: Exception | None = None
         for key in reversed(info["mods"]):
-            keyboard_output.release(key)
+            try:
+                keyboard_output.release(key)
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
         logger.debug("passthrough UP [%s]", btn_name)
+        if first_error is not None:
+            raise first_error
 
     def _execute_inline_action(self, mapping: dict, btn_name: str) -> None:
         # A gesture slot is one discrete action -- "what this button does
@@ -764,23 +865,35 @@ class KeyMapper:
             return
         keyboard_output.press("cmd")
         self._app_switch_cmd_held = True
-        time.sleep(0.02)
-        keyboard_output.tap("tab")
+        try:
+            time.sleep(0.02)
+            keyboard_output.tap("tab")
+        except Exception:
+            self._app_switch_cmd_held = False
+            try:
+                keyboard_output.release("cmd")
+            except Exception:
+                logger.debug("rollback release failed for cmd", exc_info=True)
+            raise
         self._app_switch_active = True
         self._app_switch_last_input = time.monotonic()
         logger.info("app_switch_mode entered [%s] → cmd held, second app highlighted", btn_name)
 
     def _exit_app_switch_mode(self, confirm: bool) -> None:
-        if not self._app_switch_active:
+        was_active = self._app_switch_active
+        cmd_held = self._app_switch_cmd_held
+        if not was_active and not cmd_held:
             return
-        if not confirm and self._app_switch_cmd_held:
-            keyboard_output.tap("escape")
-            time.sleep(0.02)
-        if self._app_switch_cmd_held:
-            keyboard_output.release("cmd")
         self._app_switch_active = False
         self._app_switch_cmd_held = False
         self._app_switch_last_input = 0.0
+        try:
+            if not confirm and cmd_held:
+                keyboard_output.tap("escape")
+                time.sleep(0.02)
+        finally:
+            if cmd_held:
+                keyboard_output.release("cmd")
         logger.info("app_switch_mode exited (confirm=%s)", confirm)
 
     def _app_switch_step(self, reverse: bool) -> None:
@@ -790,8 +903,13 @@ class KeyMapper:
         self._app_switch_last_input = time.monotonic()
         if reverse:
             keyboard_output.press("shift")
-            keyboard_output.tap("tab")
-            keyboard_output.release("shift")
+            try:
+                keyboard_output.tap("tab")
+            finally:
+                try:
+                    keyboard_output.release("shift")
+                except Exception:
+                    logger.debug("failed releasing shift after reverse app switch step", exc_info=True)
             logger.debug("app_switch_mode previous → cmd+shift+tab")
         else:
             keyboard_output.tap("tab")
@@ -827,10 +945,26 @@ class KeyMapper:
 
         logger.info("fullscreen screenshot captured to clipboard (paste=%s)", paste)
         if paste:
+            if front_app is None:
+                logger.info("screenshot kept on clipboard: original frontmost app unknown")
+                return
             _activate_macos_app(front_app)
             time.sleep(0.2)
-            keyboard_output.send_combination(["cmd", "v"])
-            logger.info("fullscreen screenshot pasted")
+            current_front = _frontmost_macos_app()
+            target_pid = _macos_app_pid(front_app)
+            current_pid = _macos_app_pid(current_front)
+            if target_pid is not None and current_pid != target_pid:
+                logger.info(
+                    "screenshot kept on clipboard: frontmost app changed (%s -> %s)",
+                    target_pid,
+                    current_pid,
+                )
+                return
+            try:
+                keyboard_output.send_combination(["cmd", "v"])
+                logger.info("fullscreen screenshot pasted")
+            except Exception:
+                logger.warning("fullscreen screenshot paste failed; image kept on clipboard", exc_info=True)
 
 
 def _button_label(button_index: int, mode: str = "single_right") -> str:
@@ -846,6 +980,15 @@ def _frontmost_macos_app():
         return NSWorkspace.sharedWorkspace().frontmostApplication()
     except Exception:
         logger.debug("Unable to capture frontmost macOS app", exc_info=True)
+        return None
+
+
+def _macos_app_pid(app) -> int | None:
+    if app is None:
+        return None
+    try:
+        return int(app.processIdentifier())
+    except Exception:
         return None
 
 

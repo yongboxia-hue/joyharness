@@ -2,6 +2,25 @@
 
 本文件记录对使用者可见的变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.2.5] — 2026-12-09
+
+### 修复
+
+- **彻底根治长时间挂后台后触发组合键的静默闪退（`SIGPIPE`）。** 当输入网关偶发耗时超过超时阈值、运行时提前关闭本地 socket 时，原生端回写响应会触发未屏蔽的 `SIGPIPE`（信号 13）导致 App 无崩溃报告静默退出。现已在进程启动最早期全局忽略 `SIGPIPE`，为每条 `accept()` 连接设置 `SO_NOSIGPIPE` 与读写超时，并完整处理短写、`EINTR` 与 `EPIPE`
+- **禁用 macOS App Nap 并放宽网关超时。** 无窗口菜单栏 App（`LSUIElement = 1`）长时间挂后台不再被系统节流（同时声明 `ProcessInfo.beginActivity([.userInitiatedAllowingIdleSystemSleep, .latencyCritical])` 与 `Info.plist` `NSAppSleepDisabled = true`），运行时默认网关超时从 `1.0s` 放宽至 `3.0s`
+- **消除长按超时后误发短按与读手柄线程死亡。** 补齐 `RawJoyConReader._loop`（含 HID 枚举与 `finally` 清理）全链路异常边界；断连或异常清理改为取消待执行手势并释放已按下键（不再误调 `button_up_name()` 导致 `Shift+Enter` 失败后误发 `Enter`）；全部定时手势分支改为先提交状态再执行外部动作；部分失败自动回滚已按下的修饰键，避免卡键
+- **消除慢操作对实时按键的队头阻塞与退出死锁。** `InputGateway` 将 `focus_input` 与 `run_script(wait: true)` 移至并发 I/O 队列，不再阻塞串行按键队列；`InputFocus` 增加 `0.25s` 单次 AX 超时、`0.65s` 总预算、前台窗口优先搜索与安全类型/范围校验
+- **修复多项审计发现的潜在风险与边界缺陷。** `InputGateway` 增加同 UID 校验与生产环境会话令牌鉴权、按键时长上限校验及逐键容错 `release_all`；`ScriptRunner` 改用 `posix_spawn` 独立进程组（超时强杀整棵后代进程树）、异步 `stdin` 写入与全局并发上限；`window_switcher` AppleScript 回退改用 `on run argv` 参数化杜绝注入；修复 `deadzone = 0` 摇杆中心除零、单实例锁争用清空持有者 PID、旧 IPC 命令误删新命令、配置三方合并混入旧手势槽、诊断包多字节中文日志截断丢失及遗留命令脱敏、DMG 内置安装器缺少 `lib/bundle-layout.sh`、Preview 停止脚本误删活跃 `input.sock`
+- **运行时意外退出自动自愈与防卡键。** 后台服务意外退出时立即释放原生网关持有的所有修饰键，并按指数退避自动拉起（60 秒内最多 5 次，避免重启风暴）；菜单栏右键新增「释放所有按键」一键兜底
+
+### 优化
+
+- **热路径性能翻倍并大幅降低空载开销。** `NativeInputClient` 与 `InputGateway` 升级为持久 Keep-Alive Unix socket 复用与单调计数请求 ID（实测 `ping` p50 `28.7µs → 13.7µs`、`press+release` p50 `66.2µs → 31.3µs`、`p99` 下降 >60%）；消除 `tap`/`combination` 客户端重复 `release`/`press` 往返；移除 HID 读循环每帧多余的 10ms `sleep` 并将长按短震改为非阻塞计时；`status.json` 改为按变更写入 + 1.5s 心跳，`AppModel` 改为单次读盘与签名缓存；运行时日志补充毫秒时间戳
+
+### 测试
+
+- **历史缺陷全部沉淀为属性测试与契约守护。** 新增 [tests/test_property_invariants.py](tests/test_property_invariants.py) 与扩充后的 Swift 网关/配置合并/诊断导出属性测试，覆盖 `SIGPIPE` 并发断开、队头阻塞隔离、进程组超时强杀、250 轮带故障注入的状态机随机轨迹、修饰键引用计数、多字节 UTF-8 日志截断、AppleScript 注入免疫、零死区 fuzz、配置校验 fuzz 与 `hidapi` 并发互斥；`verify-native-ui-contract.py` 新增 7 条防回退契约断言
+
 ## [0.2.4] — 2026-12-06
 
 ### 新增

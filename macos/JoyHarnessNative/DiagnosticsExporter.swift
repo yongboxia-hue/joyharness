@@ -46,17 +46,41 @@ enum DiagnosticsExporter {
         copySanitizedConfig(from: snapshot.runtimeURL.appendingPathComponent("config/user.json"), to: root.appendingPathComponent("mapping-config.json"))
         copyLogTail(from: snapshot.runtimeURL.appendingPathComponent("Logs/runtime.log"), to: root.appendingPathComponent("native-runtime.log"))
 
-        try? manager.removeItem(at: destination)
+        let tempArchive = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? manager.removeItem(at: tempArchive) }
+
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        task.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", root.path, destination.path]
+        task.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", root.path, tempArchive.path]
         let errorPipe = Pipe()
         task.standardError = errorPipe
         try task.run()
+
+        // Drain stderr concurrently so a verbose ditto failure cannot deadlock
+        // when filling the OS pipe buffer before waitUntilExit().
+        var stderrData = Data()
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.leave()
+        }
         task.waitUntilExit()
+        errGroup.wait()
+
         guard task.terminationStatus == 0 else {
-            let message = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "ditto failed"
-            throw NSError(domain: "JoyHarness.Diagnostics", code: Int(task.terminationStatus), userInfo: [NSLocalizedDescriptionKey: message])
+            let message = String(decoding: stderrData, as: UTF8.self)
+            throw NSError(
+                domain: "JoyHarness.Diagnostics",
+                code: Int(task.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "ditto failed" : message]
+            )
+        }
+        if manager.fileExists(atPath: destination.path) {
+            _ = try manager.replaceItemAt(destination, withItemAt: tempArchive)
+        } else {
+            try manager.moveItem(at: tempArchive, to: destination)
         }
     }
 
@@ -83,14 +107,59 @@ enum DiagnosticsExporter {
             }
             root["scripts"] = redacted
         }
+        if let profiles = root["profiles"] as? [String: Any] {
+            root["profiles"] = redactLegacyInlinePayloads(profiles)
+        }
         try? writeJSON(root, to: destination)
     }
 
+    /// Also redact any legacy inline `exec.command` or `macro` `type.text` payloads
+    /// so hand-edited configs never leak shell commands or typed secrets.
+    private static func redactLegacyInlinePayloads(_ value: Any) -> Any {
+        if var dict = value as? [String: Any] {
+            if (dict["action"] as? String) == "exec", dict["command"] != nil {
+                dict["command"] = "<redacted>"
+            }
+            if (dict["type"] as? String) == "type", dict["text"] != nil {
+                dict["text"] = "<redacted>"
+            }
+            for (key, nested) in dict {
+                dict[key] = redactLegacyInlinePayloads(nested)
+            }
+            return dict
+        }
+        if let array = value as? [Any] {
+            return array.map { redactLegacyInlinePayloads($0) }
+        }
+        return value
+    }
+
     private static func copyLogTail(from source: URL, to destination: URL) {
-        guard let data = try? Data(contentsOf: source) else { return }
-        let limit = 400_000
-        let tail = data.count > limit ? data.suffix(limit) : data[...]
-        guard let text = String(data: Data(tail), encoding: .utf8) else { return }
+        guard let handle = try? FileHandle(forReadingFrom: source) else { return }
+        defer { try? handle.close() }
+        let limit: UInt64 = 400_000
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        let truncated = fileSize > limit
+        if truncated {
+            try? handle.seek(toOffset: fileSize - limit)
+        } else {
+            try? handle.seek(toOffset: 0)
+        }
+        guard var tail = try? handle.read(upToCount: Int(limit)), !tail.isEmpty else { return }
+        // Advance past any UTF-8 continuation bytes so slicing a multi-byte
+        // Chinese log file never discards the entire log attachment.
+        if truncated {
+            if let firstNewline = tail.firstIndex(of: 0x0A), firstNewline + 1 < tail.endIndex {
+                tail = Data(tail[(firstNewline + 1)...])
+            } else {
+                var idx = tail.startIndex
+                while idx < tail.endIndex && (tail[idx] & 0xC0) == 0x80 {
+                    idx = tail.index(after: idx)
+                }
+                if idx > tail.startIndex { tail = Data(tail[idx...]) }
+            }
+        }
+        let text = String(decoding: tail, as: UTF8.self)
         let sensitiveTerms = ["authorization", "cookie", "password", "secret", "token"]
         let sanitized = text
             .split(separator: "\n", omittingEmptySubsequences: false)

@@ -12,8 +12,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -220,13 +222,17 @@ def main() -> None:
     if args.verbose:
         log_path = Path(__file__).resolve().parent.parent / "nsjc.log"
         handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
-    # The pid and the date are both here because the app appends every
-    # runtime's output to one file that is never rotated. Diagnosing the
-    # 2026-09-14 crash meant separating two code versions and several
-    # processes out of 181k undated lines that all looked alike.
+    # Ignore SIGPIPE so a dropped stdout/stderr pipe or socket never kills the
+    # runtime before our normal exception/cleanup path runs.
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+    # The pid, date, and milliseconds are all here because the app appends every
+    # runtime's output to one file and ordering IPC timeouts against macOS
+    # unified logs requires millisecond timestamps.
     logging.basicConfig(
         level=log_level,
-        format="%(asctime)s [pid %(process)d] [%(levelname)s] %(name)s: %(message)s",
+        format="%(asctime)s.%(msecs)03d [pid %(process)d] [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers,
     )
@@ -248,7 +254,7 @@ def main() -> None:
         config_path = get_platform_config_path()
     try:
         config = load_config(config_path)
-    except (FileNotFoundError, ValueError) as e:
+    except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError, TypeError) as e:
         print(f"Config error: {e}")
         sys.exit(1)
 

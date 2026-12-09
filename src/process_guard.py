@@ -20,6 +20,7 @@ which run applicationWillTerminate.
 from __future__ import annotations
 
 import atexit
+import errno
 import fcntl
 import logging
 import os
@@ -61,12 +62,19 @@ class SingleInstanceLock:
     def acquire(self) -> bool:
         """Take the lock, or return False if another process holds it."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self._path, "w")
+        # Never open with "w" before flock(): truncating on open would erase the
+        # live holder's PID whenever a second instance loses the race.
+        fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+        handle = os.fdopen(fd, "r+", encoding="utf-8")
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as error:
             handle.close()
-            return False
+            if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return False
+            raise
+        handle.seek(0)
+        handle.truncate(0)
         handle.write(f"{os.getpid()}\n")
         handle.flush()
         self._handle = handle

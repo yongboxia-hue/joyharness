@@ -117,8 +117,15 @@ class JoyHarnessRuntime:
 
         selected_apps = self.config.get("selected_apps")
         if selected_apps:
-            self.key_mapper_right._window_cycler.app_names = selected_apps
-            self.key_mapper_left._window_cycler.app_names = selected_apps
+            self.key_mapper_right._window_cycler.app_names = list(selected_apps)
+            self.key_mapper_left._window_cycler.app_names = list(selected_apps)
+
+        from .runtime_ipc import PAUSE_FILE, RuntimeIpcBridge
+
+        # Restore persisted pause choice BEFORE starting HID readers so an early
+        # button press never leaks through while paused.
+        if PAUSE_FILE.exists():
+            self.set_paused(True)
 
         self.raw_reader = RawJoyConReader(
             self.stop_event,
@@ -137,16 +144,17 @@ class JoyHarnessRuntime:
         self.raw_reader_left.start()
         self.raw_reader.start()
 
-        from .runtime_ipc import RuntimeIpcBridge
-
         self.ipc_bridge = RuntimeIpcBridge(self)
         self.ipc_bridge.start()
 
-        from .constants import MODE_LABELS
+        from .constants import DEFAULT_DEADZONE, MODE_LABELS
 
         profile_label = MODE_LABELS.get(self.connection_mode, self.connection_mode)
         self._output(f"Connection mode: {profile_label} ({self.connection_mode})")
-        self._output(f"Deadzone: {self.config['deadzone']}, Stick mode: {self.config['stick_mode']}")
+        self._output(
+            f"Deadzone: {self.config.get('deadzone', DEFAULT_DEADZONE)}, "
+            f"Stick mode: {self.config.get('stick_mode', '4dir')}"
+        )
         self._output("Native client runtime active.")
 
         self._started = True
@@ -227,15 +235,17 @@ class JoyHarnessRuntime:
         config_path = self.config_path or get_platform_config_path()
         updated = load_config(config_path)
 
-        self.config.clear()
+        # Update in place without `.clear()` so concurrent HID reader threads
+        # never observe an empty config dict mid-reload.
+        stale_keys = set(self.config.keys()) - set(updated.keys())
         self.config.update(updated)
-        stick_enabled = bool(self.config.get("stick_enabled", True))
+        for key in stale_keys:
+            self.config.pop(key, None)
+
         if self.key_mapper_right is not None:
             self.key_mapper_right.switch_profile(self.config, "single_right")
-            self.key_mapper_right._stick_enabled = stick_enabled
         if self.key_mapper_left is not None:
             self.key_mapper_left.switch_profile(self.config, "single_left")
-            self.key_mapper_left._stick_enabled = stick_enabled
 
         return {"config_path": config_path}
 

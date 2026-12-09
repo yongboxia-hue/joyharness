@@ -11,17 +11,31 @@ let runtimeAlreadyRunningExitCode: Int32 = 3
 @MainActor
 final class RuntimeManager {
     private let state: AppState
+    private let gatewayToken: String?
+    private let onUnexpectedExit: (() -> Void)?
     private var process: Process?
     private var logHandle: FileHandle?
     private var stopping = false
+    private var autoRestartTask: Task<Void, Never>?
+    private var recentCrashTimestamps: [Date] = []
+    private static let maxAutoRestartsPerWindow = 5
+    private static let autoRestartWindowSeconds: TimeInterval = 60
 
-    init(state: AppState) {
+    init(
+        state: AppState,
+        gatewayToken: String? = nil,
+        onUnexpectedExit: (() -> Void)? = nil
+    ) {
         self.state = state
+        self.gatewayToken = gatewayToken
+        self.onUnexpectedExit = onUnexpectedExit
     }
 
     func startIfNeeded() {
         guard state.buildFlavor == "production" else { return }
         guard process?.isRunning != true else { return }
+        autoRestartTask?.cancel()
+        autoRestartTask = nil
 
         do {
             let executable = try runtimeExecutableURL()
@@ -45,6 +59,9 @@ final class RuntimeManager {
             environment["JOYHARNESS_INPUT_BACKEND"] = "native"
             environment["JOYHARNESS_NATIVE_INPUT_SOCKET"] = state.ipcURL.appendingPathComponent("input.sock").path
             environment["JOYHARNESS_IPC_DIR"] = state.ipcURL.path
+            if let gatewayToken {
+                environment["JOYHARNESS_GATEWAY_TOKEN"] = gatewayToken
+            }
             task.environment = environment
             task.standardOutput = handle
             task.standardError = handle
@@ -56,8 +73,16 @@ final class RuntimeManager {
                     self.process = nil
                     try? self.logHandle?.close()
                     self.logHandle = nil
-                    if !self.stopping && terminated.terminationStatus != 0 {
-                        self.state.lastError = Self.stopReason(for: terminated.terminationStatus)
+                    let exitCode = terminated.terminationStatus
+                    if !self.stopping && exitCode != 0 {
+                        // Release any keys held by the gateway before the runtime died
+                        // so a crash never leaves Cmd/Shift/Option stuck down.
+                        self.onUnexpectedExit?()
+                        if exitCode != runtimeAlreadyRunningExitCode, self.scheduleAutoRestart(exitCode: exitCode) {
+                            NSLog("JoyHarness: runtime exited with code %d; auto-restarting", exitCode)
+                        } else {
+                            self.state.lastError = Self.stopReason(for: exitCode)
+                        }
                     }
                     self.state.refreshStatus()
                 }
@@ -75,11 +100,14 @@ final class RuntimeManager {
     }
 
     func restart() {
+        recentCrashTimestamps.removeAll()
         stop()
         startIfNeeded()
     }
 
     func stop() {
+        autoRestartTask?.cancel()
+        autoRestartTask = nil
         guard let task = process else { return }
         stopping = true
         if task.isRunning {
@@ -97,15 +125,39 @@ final class RuntimeManager {
             //
             // Leaving a killed runtime behind is recoverable -- the next
             // launch clears leftovers. An app that cannot be quit is not.
-            if !waitForExit(task, timeout: 5) {
+            if !waitForExit(task, timeout: 3) {
                 NSLog("JoyHarness: runtime did not exit on request; killing it")
                 kill(task.processIdentifier, SIGKILL)
-                _ = waitForExit(task, timeout: 2)
+                _ = waitForExit(task, timeout: 1)
             }
         }
         process = nil
         try? logHandle?.close()
         logHandle = nil
+    }
+
+    private func scheduleAutoRestart(exitCode: Int32) -> Bool {
+        let now = Date()
+        recentCrashTimestamps.removeAll { now.timeIntervalSince($0) > Self.autoRestartWindowSeconds }
+        guard recentCrashTimestamps.count < Self.maxAutoRestartsPerWindow else {
+            return false
+        }
+        recentCrashTimestamps.append(now)
+        let attempt = recentCrashTimestamps.count
+        let delaySeconds: Double
+        switch attempt {
+        case 1: delaySeconds = 0.8
+        case 2: delaySeconds = 2.0
+        default: delaySeconds = 4.0
+        }
+        autoRestartTask?.cancel()
+        autoRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, !self.stopping, self.process == nil else { return }
+            NSLog("JoyHarness: restarting runtime (attempt %d after exit %d)", attempt, exitCode)
+            self.startIfNeeded()
+        }
+        return true
     }
 
     /// Wait for a process to exit, up to a deadline. True if it did.
@@ -136,24 +188,7 @@ final class RuntimeManager {
     /// running.
     private func terminateRuntimesNotOwnedByUs(configPath: String) {
         let ours = process?.processIdentifier
-        let listing = Process()
-        listing.executableURL = URL(fileURLWithPath: "/bin/ps")
-        listing.arguments = ["-Ao", "pid=,command="]
-        let pipe = Pipe()
-        listing.standardOutput = pipe
-        guard (try? listing.run()) != nil else { return }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        listing.waitUntilExit()
-        guard let text = String(data: data, encoding: .utf8) else { return }
-
-        var stale: [pid_t] = []
-        for line in text.split(separator: "\n") {
-            guard line.contains("JoyHarnessRuntime"), line.contains(configPath) else { continue }
-            let trimmed = line.drop(while: { $0 == " " })
-            guard let pidText = trimmed.split(separator: " ", maxSplits: 1).first,
-                  let pid = pid_t(pidText), pid != ours, pid != getpid() else { continue }
-            stale.append(pid)
-        }
+        let stale = Self.matchingRuntimePIDs(configPath: configPath, excluding: ours)
         guard !stale.isEmpty else { return }
 
         for pid in stale {
@@ -161,16 +196,57 @@ final class RuntimeManager {
             kill(pid, SIGTERM)
         }
         // Give them a moment to release the Joy-Cons and the IPC lock, then
-        // insist. A leftover that ignores SIGTERM would otherwise keep the
-        // controller and make the new runtime look broken.
+        // insist. Re-verify process identity before SIGKILL so PID reuse can
+        // never hit an unrelated process.
         let deadline = Date().addingTimeInterval(3)
         while Date() < deadline && stale.contains(where: { kill($0, 0) == 0 }) {
-            Thread.sleep(forTimeInterval: 0.1)
+            Thread.sleep(forTimeInterval: 0.08)
         }
-        for pid in stale where kill(pid, 0) == 0 {
+        let stillMatching = Set(Self.matchingRuntimePIDs(configPath: configPath, excluding: ours))
+        for pid in stale where stillMatching.contains(pid) && kill(pid, 0) == 0 {
             NSLog("JoyHarness: leftover runtime \(pid) ignored SIGTERM; killing")
             kill(pid, SIGKILL)
         }
+    }
+
+    /// Match strictly processes owned by our UID whose executable basename is
+    /// `JoyHarnessRuntime` and whose arguments contain `--config <configPath>`
+    /// as a complete suffix or token (never matching grep/editors/other dirs).
+    private static func matchingRuntimePIDs(configPath: String, excluding ownPID: pid_t?) -> [pid_t] {
+        let listing = Process()
+        listing.executableURL = URL(fileURLWithPath: "/bin/ps")
+        listing.arguments = ["-u", "\(getuid())", "-o", "pid=,command="]
+        let pipe = Pipe()
+        listing.standardOutput = pipe
+        guard (try? listing.run()) != nil else { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        listing.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+
+        let needle = "--config \(configPath)"
+        let selfPID = getpid()
+        var matches: [pid_t] = []
+        for rawLine in text.split(separator: "\n") {
+            let trimmed = rawLine.drop(while: { $0 == " " })
+            let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2,
+                  let pid = pid_t(parts[0]),
+                  pid != ownPID, pid != selfPID else { continue }
+            let command = String(parts[1])
+            guard let configRange = command.range(of: needle) else { continue }
+            // Ensure `--config <path>` ends at EOL or whitespace (not `.backup`).
+            if configRange.upperBound != command.endIndex,
+               !command[configRange.upperBound].isWhitespace {
+                continue
+            }
+            // Executable segment before ` --` must end with `/JoyHarnessRuntime` or equal `JoyHarnessRuntime`.
+            let beforeFlags = command.components(separatedBy: " --").first ?? command
+            guard beforeFlags == "JoyHarnessRuntime" || beforeFlags.hasSuffix("/JoyHarnessRuntime") else {
+                continue
+            }
+            matches.append(pid)
+        }
+        return matches
     }
 
     /// Why the backend stopped, in terms the user can act on.
@@ -281,11 +357,17 @@ final class RuntimeManager {
         if configVersion(at: source) > configVersion(at: destination) {
             let stamp = ISO8601DateFormatter().string(from: Date())
                 .replacingOccurrences(of: ":", with: "-")
-            let backup = configDirectory.appendingPathComponent("user-\(stamp).json.backup")
-            try? manager.removeItem(at: backup)
-            try? manager.copyItem(at: destination, to: backup)
+            let existingRaw = try Data(contentsOf: destination)
+            let parsedInstalled = (try? JSONSerialization.jsonObject(with: existingRaw)) as? [String: Any]
+            let backupName = parsedInstalled == nil
+                ? "user-corrupt-\(stamp).json.backup"
+                : "user-\(stamp).json.backup"
+            let backup = configDirectory.appendingPathComponent(backupName)
+            // Require the backup to persist before overwriting the user's file.
+            try existingRaw.write(to: backup, options: .atomic)
+            Self.pruneUpgradeBackups(in: configDirectory)
 
-            let installed = (try? jsonObject(at: destination)) ?? [:]
+            let installed = parsedInstalled ?? [:]
             let incoming = try jsonObject(at: source)
             // No stored baseline means this install predates the merge, and
             // every difference could be the user's. Treating the new defaults
@@ -307,6 +389,20 @@ final class RuntimeManager {
         }
 
         return destination
+    }
+
+    private static func pruneUpgradeBackups(in configDirectory: URL, limit: Int = 20) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: configDirectory,
+            includingPropertiesForKeys: nil
+        ) else { return }
+        let matching = entries
+            .filter { $0.lastPathComponent.hasPrefix("user-") && $0.lastPathComponent.hasSuffix(".json.backup") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard matching.count > limit else { return }
+        for stale in matching.dropLast(limit) {
+            try? FileManager.default.removeItem(at: stale)
+        }
     }
 
     private func jsonObject(at url: URL) throws -> [String: Any] {

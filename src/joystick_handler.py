@@ -26,13 +26,19 @@ def apply_deadzone(x: float, y: float, deadzone: float) -> tuple[float, float]:
     Returns:
         Filtered (x, y) tuple.
     """
-    magnitude = math.sqrt(x * x + y * y)
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(deadzone)):
+        return (0.0, 0.0)
+    if deadzone >= 1.0:
+        return (0.0, 0.0)
+    dz = max(0.0, deadzone)
 
-    if magnitude < deadzone:
+    magnitude = math.hypot(x, y)
+
+    if magnitude == 0.0 or magnitude < dz:
         return (0.0, 0.0)
 
     # Rescale: map [deadzone, 1.0] → [0.0, 1.0] linearly
-    scale = (magnitude - deadzone) / (1.0 - deadzone)
+    scale = (magnitude - dz) / (1.0 - dz)
     scale = min(scale, 1.0)
 
     return (x / magnitude * scale, y / magnitude * scale)
@@ -49,7 +55,9 @@ def get_direction(x: float, y: float, mode: str = "4dir") -> str | None:
     Returns:
         Direction string ("up", "down", "left", "right", etc.) or None if centered.
     """
-    magnitude = math.sqrt(x * x + y * y)
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    magnitude = math.hypot(x, y)
     if magnitude < 0.1:
         return None
 

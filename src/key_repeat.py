@@ -31,16 +31,16 @@ _DEFAULT_REPEAT_UNITS = 6     # 90ms between repeats after that
 # Keys that are held rather than repeated. A keyboard does not machine-gun
 # a modifier when you hold it -- it just stays down -- so neither do we.
 MODIFIERS: frozenset[str] = frozenset({
-    "cmd", "cmd_l", "cmd_r",
-    "ctrl", "ctrl_l", "ctrl_r",
-    "alt", "alt_l", "alt_r",
+    "cmd", "cmd_l", "cmd_r", "command", "windows", "win", "super",
+    "ctrl", "ctrl_l", "ctrl_r", "control",
+    "alt", "alt_l", "alt_r", "option",
     "shift", "shift_l", "shift_r",
-    "fn", "caps_lock",
+    "fn", "function", "caps_lock",
 })
 
 
 def is_modifier(key: str) -> bool:
-    return key.lower() in MODIFIERS
+    return key.lower().strip() in MODIFIERS
 
 
 def _read_units(preference: str, fallback: int) -> int:

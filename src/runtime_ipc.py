@@ -26,11 +26,16 @@ def ensure_ipc_dir() -> None:
 class RuntimeIpcBridge:
     """Publishes runtime status and consumes menu commands."""
 
+    _MAX_COMMAND_BYTES = 1_048_576
+
     def __init__(self, runtime) -> None:
         self._runtime = runtime
         self._thread: threading.Thread | None = None
         self._last_paused: bool | None = None
         self._last_command_id: str | None = None
+        self._last_status_json: str | None = None
+        self._last_status_path: Path | None = None
+        self._last_status_written_at: float = 0.0
 
     def start(self) -> None:
         ensure_ipc_dir()
@@ -107,9 +112,22 @@ class RuntimeIpcBridge:
         # overlapping at all, but the two do overlap briefly across a restart,
         # and a status write is not worth losing to that.
         tmp = STATUS_FILE.with_suffix(f".{os.getpid()}.tmp")
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        now = time.monotonic()
+        if (
+            running
+            and self._last_status_path == STATUS_FILE
+            and self._last_status_json == encoded
+            and (now - self._last_status_written_at) < 1.5
+            and STATUS_FILE.exists()
+        ):
+            return
         try:
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(encoded, encoding="utf-8")
             tmp.replace(STATUS_FILE)
+            self._last_status_json = encoded
+            self._last_status_path = STATUS_FILE
+            self._last_status_written_at = now
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -117,14 +135,33 @@ class RuntimeIpcBridge:
     def _consume_command(self) -> None:
         if not COMMAND_FILE.exists():
             return
+        # Atomically claim command.json before parsing/executing so a newer
+        # command written while we execute cannot be unlinked by our finally.
+        claimed = COMMAND_FILE.with_name(f".{COMMAND_FILE.name}.{os.getpid()}.claimed")
         try:
-            payload = json.loads(COMMAND_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
+            os.replace(COMMAND_FILE, claimed)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            logger.warning("Could not claim IPC command: %s", error)
+            return
+
+        try:
+            if claimed.stat().st_size > self._MAX_COMMAND_BYTES:
+                logger.warning("Ignoring oversized IPC command (> %d bytes)", self._MAX_COMMAND_BYTES)
+                return
+            payload = json.loads(claimed.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             logger.warning("Ignoring invalid IPC command: %s", error)
+            return
+        finally:
             try:
-                COMMAND_FILE.unlink(missing_ok=True)
+                claimed.unlink(missing_ok=True)
             except OSError:
                 pass
+
+        if not isinstance(payload, dict):
+            logger.warning("Ignoring non-object IPC command: %s", type(payload).__name__)
             return
 
         command_id = str(payload.get("id", "")).strip()
@@ -144,11 +181,6 @@ class RuntimeIpcBridge:
                 ok=False,
                 error=str(error) or error.__class__.__name__,
             )
-        finally:
-            try:
-                COMMAND_FILE.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def _execute_command(self, command_type: str, payload) -> dict:
         if command_type == "ping":
@@ -157,11 +189,23 @@ class RuntimeIpcBridge:
             if not isinstance(payload, dict) or not isinstance(payload.get("paused"), bool):
                 raise ValueError("set_paused requires a boolean payload.paused")
             paused = bool(payload["paused"])
-            self._runtime.set_paused(paused)
-            if paused:
-                PAUSE_FILE.touch()
-            else:
-                PAUSE_FILE.unlink(missing_ok=True)
+            previous_file_exists = PAUSE_FILE.exists()
+            try:
+                if paused:
+                    PAUSE_FILE.touch()
+                else:
+                    PAUSE_FILE.unlink(missing_ok=True)
+                self._runtime.set_paused(paused)
+            except BaseException:
+                # Keep memory state and PAUSE_FILE aligned on failure.
+                try:
+                    if previous_file_exists:
+                        PAUSE_FILE.touch()
+                    else:
+                        PAUSE_FILE.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             self._last_paused = paused
             return {"paused": paused}
         if command_type == "hold_output":
@@ -219,9 +263,13 @@ class RuntimeIpcBridge:
             "error": error,
             "completed_at": time.time(),
         }
-        temp = COMMAND_RESULT_FILE.with_name(f".{COMMAND_RESULT_FILE.name}.tmp")
-        temp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
-        temp.replace(COMMAND_RESULT_FILE)
+        temp = COMMAND_RESULT_FILE.with_name(f".{COMMAND_RESULT_FILE.name}.{os.getpid()}.tmp")
+        try:
+            temp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+            temp.replace(COMMAND_RESULT_FILE)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
 
     def _consume_pause_command(self) -> None:
         paused = PAUSE_FILE.exists()

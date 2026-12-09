@@ -26,6 +26,13 @@ case "$BUILD_ROOT" in
     exit 1
     ;;
 esac
+case "$OUTPUT_DIR" in
+  "$ROOT_DIR"/build/*|/tmp/*|"${TMPDIR:-/tmp}"/*) ;;
+  *)
+    echo "Refusing to overwrite a runtime output directory outside build or temporary storage: $OUTPUT_DIR" >&2
+    exit 1
+    ;;
+esac
 
 mkdir -p "$BUILD_ROOT"
 if [ ! -x "$VENV_DIR/bin/python" ]; then

@@ -168,7 +168,7 @@ struct ShortcutDefinition: Equatable {
             guard KeyboardKeyCatalog.keyCode(for: key) != nil else {
                 throw ShortcutParseError.unsupported(token)
             }
-            if ["cmd", "cmd_r", "ctrl", "ctrl_r", "alt", "alt_r", "shift", "shift_r", "fn"].contains(key) {
+            if ["cmd", "cmd_r", "ctrl", "ctrl_r", "alt", "alt_r", "shift", "shift_l", "shift_r", "fn"].contains(key) {
                 if !modifiers.contains(key) { modifiers.append(key) }
             } else if !regularKeys.contains(key) {
                 regularKeys.append(key)

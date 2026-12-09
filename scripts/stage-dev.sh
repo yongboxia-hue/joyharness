@@ -91,6 +91,7 @@ fi
 run "UI contract"            "$PYTHON" scripts/verify-native-ui-contract.py
 run "Config upgrade merge"   bash scripts/test-config-upgrade-merge.sh
 run "Config and runtime IPC" env PYTHONPATH=. "$PYTHON" tests/test_config_and_runtime_ipc.py
+run "Property invariants"    env PYTHONPATH=. "$PYTHON" tests/test_property_invariants.py
 run "Native input client"    env PYTHONPATH=. "$PYTHON" tests/test_native_input_client.py
 run "Native ConfigStore"     bash scripts/test-native-config-store.sh
 run "Native input gateway"   bash scripts/test-native-input-gateway.sh

@@ -147,7 +147,7 @@ struct SettingsView: View {
                             symbol: "moon.zzz",
                             title: String(localized: "手柄闲着的时候自动休眠"),
                             detail: state.idleSleepEnabled
-                                ? String(localized: "放着不用 \(Int(state.idleSleepMinutes)) 分钟就自己睡，按一下手柄就醒。")
+                                ? String(localized: "放着不用 \(Self.safeSleepMinutes(state.idleSleepMinutes)) 分钟就自己睡，按一下手柄就醒。")
                                 : String(localized: "手柄一直连着会耗电。开启后放着不用它会自己睡，按一下就醒。"),
                             tint: .secondary,
                             trailing: AnyView(
@@ -251,5 +251,10 @@ struct SettingsView: View {
             ScriptManagerSheet()
                 .environmentObject(state)
         }
+    }
+
+    private static func safeSleepMinutes(_ raw: Double) -> Int {
+        guard raw.isFinite, raw > 0 else { return 0 }
+        return Int(min(1440.0, raw).rounded())
     }
 }

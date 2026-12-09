@@ -21,6 +21,11 @@ enum InputFocus {
     /// it had already passed.
     private static let maximumDepth = 80
     private static let maximumVisited = 30000
+    /// Bound individual AX IPC calls and the whole search so an unresponsive
+    /// target application cannot pin a worker thread for many seconds.
+    private static let axMessagingTimeoutSeconds: Float = 0.25
+    private static let maximumSearchSeconds: CFAbsoluteTime = 0.65
+    private static let maximumCoordinateMagnitude: CGFloat = 1_000_000
 
     struct Candidate {
         let element: AXUIElement
@@ -47,20 +52,48 @@ enum InputFocus {
         // not messages to another process: AppKit answers them in place, on
         // the calling thread -- and setting focus runs makeFirstResponder,
         // which traps anywhere but the main thread. The gateway calls this
-        // from its socket queue, so pressing X over JoyHarness's own window
-        // (the walkthrough's practice field, the 按键 page) killed the app.
+        // from its concurrent socket I/O queue, so pressing X over JoyHarness's
+        // own window (the walkthrough's practice field, the 按键 page) killed the app.
         if app.processIdentifier == ProcessInfo.processInfo.processIdentifier, !Thread.isMainThread {
             return try DispatchQueue.main.sync { try focusFrontmostInput() }
         }
 
-        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let targetPID = app.processIdentifier
+        let axApp = AXUIElementCreateApplication(targetPID)
+        AXUIElementSetMessagingTimeout(axApp, axMessagingTimeoutSeconds)
+
+        let deadline = CFAbsoluteTimeGetCurrent() + maximumSearchSeconds
         var visited = 0
         var candidates: [Candidate] = []
-        collect(from: axApp, depth: 0, visited: &visited, into: &candidates)
+
+        // Search the focused / main window first to skip menu bars, drawers,
+        // and hidden background windows in large Electron apps.
+        var primaryWindow: AXUIElement?
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+           let ref = winRef, CFGetTypeID(ref) == AXUIElementGetTypeID() {
+            primaryWindow = (ref as! AXUIElement)
+        } else if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &winRef) == .success,
+                  let ref = winRef, CFGetTypeID(ref) == AXUIElementGetTypeID() {
+            primaryWindow = (ref as! AXUIElement)
+        }
+
+        if let window = primaryWindow {
+            collect(from: window, depth: 0, visited: &visited, deadline: deadline, into: &candidates)
+        }
+        if candidates.isEmpty, CFAbsoluteTimeGetCurrent() < deadline {
+            collect(from: axApp, depth: 0, visited: &visited, deadline: deadline, into: &candidates)
+        }
 
         guard let best = candidates.max(by: { lhs, rhs in lhs.rank < rhs.rank }) else {
             // Nothing convincing. Do nothing rather than guess.
             throw InputGatewayError.invalidRequest("\(app.localizedName ?? "当前应用")里没有找到输入框")
+        }
+
+        // Verify the user hasn't switched away while we were scanning a slow tree.
+        if let currentFront = NSWorkspace.shared.frontmostApplication,
+           currentFront.processIdentifier != targetPID {
+            throw InputGatewayError.invalidRequest("前台应用已切换，取消聚焦")
         }
 
         let result = AXUIElementSetAttributeValue(
@@ -73,20 +106,28 @@ enum InputFocus {
             .sorted { $0.rank > $1.rank }
             .prefix(6)
             .map { "\($0.role == kAXTextAreaRole as String ? "area" : "field")" +
-                   "\(Int($0.frame.width))x\(Int($0.frame.height))@\(Int($0.frame.minY))" }
+                   "\(safeInt($0.frame.width))x\(safeInt($0.frame.height))@\(safeInt($0.frame.minY))" }
             .joined(separator: " ")
         return "\(app.localizedName ?? "?") → \(best.role) " +
-               "\(Int(best.frame.width))x\(Int(best.frame.height)) " +
+               "\(safeInt(best.frame.width))x\(safeInt(best.frame.height)) " +
                "[候选 \(candidates.count): \(considered)]"
+    }
+
+    private static func safeInt(_ value: CGFloat) -> Int {
+        guard value.isFinite else { return 0 }
+        let clamped = max(-maximumCoordinateMagnitude, min(maximumCoordinateMagnitude, value))
+        return Int(clamped)
     }
 
     private static func collect(
         from element: AXUIElement,
         depth: Int,
         visited: inout Int,
+        deadline: CFAbsoluteTime,
         into candidates: inout [Candidate]
     ) {
         guard depth < maximumDepth, visited < maximumVisited else { return }
+        if visited & 0x1F == 0, CFAbsoluteTimeGetCurrent() >= deadline { return }
         visited += 1
 
         if let role = string(element, kAXRoleAttribute),
@@ -102,7 +143,8 @@ enum InputFocus {
         ) == .success, let children = childrenRef as? [AXUIElement] else { return }
 
         for child in children {
-            collect(from: child, depth: depth + 1, visited: &visited, into: &candidates)
+            if visited >= maximumVisited { break }
+            collect(from: child, depth: depth + 1, visited: &visited, deadline: deadline, into: &candidates)
         }
     }
 
@@ -128,13 +170,27 @@ enum InputFocus {
         var positionRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionRef) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posCF = positionRef, let sizeCF = sizeRef,
+              CFGetTypeID(posCF) == AXValueGetTypeID(),
+              CFGetTypeID(sizeCF) == AXValueGetTypeID()
         else { return nil }
+
+        let posValue = posCF as! AXValue
+        let sizeValue = sizeCF as! AXValue
+        guard AXValueGetType(posValue) == .cgPoint,
+              AXValueGetType(sizeValue) == .cgSize else { return nil }
 
         var origin = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(positionRef as! AXValue, .cgPoint, &origin),
-              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
+        guard AXValueGetValue(posValue, .cgPoint, &origin),
+              AXValueGetValue(sizeValue, .cgSize, &size) else { return nil }
+        guard origin.x.isFinite, origin.y.isFinite,
+              size.width.isFinite, size.height.isFinite,
+              abs(origin.x) <= maximumCoordinateMagnitude,
+              abs(origin.y) <= maximumCoordinateMagnitude,
+              size.width >= 0, size.width <= maximumCoordinateMagnitude,
+              size.height >= 0, size.height <= maximumCoordinateMagnitude else { return nil }
         return CGRect(origin: origin, size: size)
     }
 
