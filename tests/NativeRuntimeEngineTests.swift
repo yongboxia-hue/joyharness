@@ -143,6 +143,8 @@ enum NativeRuntimeEngineTests {
         try testProtocolParityAndDecoding()
         try testDeadzoneAndDirectionProperties()
         try testPreSleepIMUProperties()
+        try testWarningBuzzRescueAndSleepCombos(shippedConfig)
+        try testRandomizedIMUSleepProperties100Traces(shippedConfig)
         try testShortLongMutualExclusionUnderTimeout(shippedConfig)
         try testStatefulMapperProperties500Traces(shippedConfig)
         try testPartialFailureRollback(shippedConfig)
@@ -216,7 +218,50 @@ enum NativeRuntimeEngineTests {
         let sub = JoyConProtocol.buildSubcommandReport(counter: 0x15, subcommand: 0x03, payload: [0x30])
         try assertTrue(sub.count == 49 && sub[0] == 0x01 && sub[1] == 0x05 && sub[10] == 0x03 && sub[11] == 0x30,
                        "subcommand shape invalid")
-        print("  ok   protocol bit-table, stick, battery & packet parity")
+
+        // 3-frame 180Hz IMU unpacking (offsets 13, 25, 37) including signed extremes
+        let f0 = JoyConProtocol.IMUSample(ax: 100, ay: -200, az: 4096, gx: -15, gy: 25, gz: 0)
+        let f1 = JoyConProtocol.IMUSample(ax: -32768, ay: 32767, az: 4100, gx: 180, gy: -95, gz: 40)
+        let f2 = JoyConProtocol.IMUSample(ax: 12, ay: 34, az: 4088, gx: -32768, gy: 32767, gz: -1)
+        let imuPkt = makeIMUPacket(frames: [f0, f1, f2])
+        let decodedFrames = JoyConProtocol.extractIMUSamples(from: imuPkt)
+        try assertTrue(decodedFrames == [f0, f1, f2], "3-frame IMU decode mismatch: \(decodedFrames)")
+        try assertTrue(JoyConProtocol.extractIMUSamples(from: Array(imuPkt.prefix(37))) == [f0, f1], "2-frame decode mismatch")
+        try assertTrue(JoyConProtocol.extractIMUSamples(from: Array(imuPkt.prefix(25))) == [f0], "1-frame decode mismatch")
+        try assertTrue(JoyConProtocol.extractIMUSamples(from: Array(imuPkt.prefix(24))).isEmpty, "short packet should yield 0 frames")
+        print("  ok   protocol bit-table, stick, battery, 3-frame IMU & packet parity")
+    }
+
+    static func makeIMUPacket(
+        frames: [JoyConProtocol.IMUSample],
+        buttonByte3: UInt8 = 0,
+        buttonByte4: UInt8 = 0
+    ) -> [UInt8] {
+        var pkt = [UInt8](repeating: 0, count: 49)
+        pkt[0] = 0x30
+        pkt[2] = 0x80 // battery level 4, discharging
+        pkt[3] = buttonByte3
+        pkt[4] = buttonByte4
+        pkt[9] = 0x00; pkt[10] = 0x08; pkt[11] = 0x80 // centered right stick
+        func putI16(_ offset: Int, _ value: Int16) {
+            let u = UInt16(bitPattern: value)
+            pkt[offset] = UInt8(u & 0xFF)
+            pkt[offset + 1] = UInt8((u >> 8) & 0xFF)
+        }
+        for (idx, f) in frames.prefix(3).enumerated() {
+            let base = 13 + idx * 12
+            putI16(base, f.ax)
+            putI16(base + 2, f.ay)
+            putI16(base + 4, f.az)
+            putI16(base + 6, f.gx)
+            putI16(base + 8, f.gy)
+            putI16(base + 10, f.gz)
+        }
+        return pkt
+    }
+
+    private static func clampI16(_ v: Double) -> Int16 {
+        Int16(max(Double(Int16.min), min(Double(Int16.max), v.rounded())))
     }
 
     static func testDeadzoneAndDirectionProperties() throws {
@@ -240,35 +285,603 @@ enum NativeRuntimeEngineTests {
     }
 
     static func testPreSleepIMUProperties() throws {
-        var checker = JoyConProtocol.PreSleepIMUChecker(startedAt: 0, rounds: 3, roundSeconds: 0.02, sampleInterval: 0.005)
+        // Deterministic LCG helper for realistic thermal noise in [-bound, +bound].
+        var rng: UInt64 = 0x2026120918000001
+        func noise(_ bound: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let span = UInt64(bound * 2 + 1)
+            return Int((rng >> 33) % span) - bound
+        }
+
+        // 1. Short/corrupted packets (< 25 bytes) must NEVER mark a round quiet or active.
+        var shortChecker = JoyConProtocol.PreSleepIMUChecker(startedAt: 0, rounds: 3, roundSeconds: 0.04)
         var t = 0.0
         for len in 0..<25 {
             let short = [UInt8](repeating: 0x30, count: len)
-            t += 0.01
-            try assertTrue(checker.observe(bytes: short, now: t) == .pending, "short packet declared idle/active")
+            t += 0.02
+            try assertTrue(shortChecker.observe(bytes: short, now: t) == .pending, "short packet len=\(len) decided")
         }
-        var steady = [UInt8](repeating: 0, count: 49)
-        steady[0] = 0x30
-        var sawIdle = false
-        for _ in 0..<40 {
-            t += 0.01
-            if checker.observe(bytes: steady, now: t) == .idle { sawIdle = true; break }
-        }
-        try assertTrue(sawIdle, "steady IMU packets never reached idle")
 
-        // Motion interrupts pre-sleep check.
-        var moving = JoyConProtocol.PreSleepIMUChecker(startedAt: 0, rounds: 3, roundSeconds: 1.0, sampleInterval: 0.01)
-        var sawActive = false
-        for i in 0..<10 {
-            var pkt = [UInt8](repeating: 0, count: 49)
-            pkt[0] = 0x30
-            let gx = Int16(i * 120)
-            pkt[19] = UInt8(truncatingIfNeeded: gx)
-            pkt[20] = UInt8(truncatingIfNeeded: gx >> 8)
-            if moving.observe(bytes: pkt, now: Double(i) * 0.02) == .active { sawActive = true; break }
+        // 2. Flat desk stationary thermal noise (including realistic LSM6DS3H 0x40 0x01
+        //    power-on transient: first 4 packets zero / startup jump during 0.20s warmup!)
+        //    at full 60Hz (3 frames/pkt = 180Hz) -> MUST reach .idle with clean stats.
+        var deskChecker = JoyConProtocol.PreSleepIMUChecker(startedAt: 0, rounds: 3, roundSeconds: 5.33)
+        var deskVerdict: JoyConProtocol.IMUVerdict = .pending
+        let dt = 1.0 / 60.0
+        for step in 1...1060 {
+            let now = Double(step) * dt
+            let frames: [JoyConProtocol.IMUSample]
+            if step <= 3 {
+                // Uninitialized all-zero frames right after 0x40 0x01
+                frames = [JoyConProtocol.IMUSample](repeating: .init(ax: 0, ay: 0, az: 0, gx: 0, gy: 0, gz: 0), count: 3)
+            } else if step <= 7 {
+                // MEMS PLL turn-on transient spike
+                frames = [JoyConProtocol.IMUSample](repeating: .init(ax: 900, ay: -700, az: 2100, gx: 600, gy: -400, gz: 300), count: 3)
+            } else {
+                frames = (0..<3).map { _ in
+                    JoyConProtocol.IMUSample(
+                        ax: clampI16(Double(noise(6))),
+                        ay: clampI16(Double(noise(6))),
+                        az: clampI16(4096.0 + Double(noise(6))),
+                        gx: clampI16(185.0 + Double(noise(3))),
+                        gy: clampI16(-92.0 + Double(noise(3))),
+                        gz: clampI16(41.0 + Double(noise(3)))
+                    )
+                }
+            }
+            deskVerdict = deskChecker.observe(bytes: makeIMUPacket(frames: frames), now: now)
+            if deskVerdict != .pending { break }
         }
-        try assertTrue(sawActive, "moving IMU packets were not detected as active")
-        print("  ok   pre-sleep IMU guard properties")
+        try assertTrue(deskVerdict == .idle, "flat desk stationary failed to sleep: \(deskChecker.summary.logDescription)")
+        try assertTrue(deskChecker.summary.tiltDegrees < 5.0 && !deskChecker.summary.tiltBoostUsed,
+                       "flat desk falsely detected tilt: \(deskChecker.summary.logDescription)")
+        try assertTrue(deskChecker.summary.accelRange <= 20 && deskChecker.summary.maxAccelStd < 6.0,
+                       "LSM6DS3H startup transient polluted stats: \(deskChecker.summary.logDescription)")
+        try assertTrue(deskChecker.summary.totalSamples >= 2500, "expected 180Hz sample count, got \(deskChecker.summary.totalSamples)")
+
+        // 3. Flat desk + single violent desk bump (150ms, gyro ±120 / accel ±320),
+        //    tested BOTH mid-sub-window AND straddling an exact 0.40s sub-window boundary!
+        for bumpStart in [2.10, 2.34] {
+            var bumpChecker = JoyConProtocol.PreSleepIMUChecker(startedAt: 0, rounds: 3, roundSeconds: 5.33)
+            var verdict: JoyConProtocol.IMUVerdict = .pending
+            for step in 1...1050 {
+                let now = Double(step) * dt
+                let inBump = now >= bumpStart && now < (bumpStart + 0.15)
+                let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                    let phase = Double(step * 3 + k)
+                    let bumpG = inBump ? 120.0 * sin(phase * 1.4) : 0.0
+                    let bumpA = inBump ? 320.0 * sin(phase * 1.4) : 0.0
+                    return JoyConProtocol.IMUSample(
+                        ax: clampI16(bumpA + Double(noise(6))),
+                        ay: clampI16(Double(noise(6))),
+                        az: clampI16(4096.0 + Double(noise(6))),
+                        gx: clampI16(185.0 + bumpG + Double(noise(3))),
+                        gy: clampI16(-92.0 + Double(noise(3))),
+                        gz: clampI16(41.0 + Double(noise(3)))
+                    )
+                }
+                verdict = bumpChecker.observe(bytes: makeIMUPacket(frames: frames), now: now)
+                if verdict != .pending { break }
+            }
+            try assertTrue(verdict == .idle,
+                           "single desk bump at t=\(bumpStart) falsely kept awake: \(bumpChecker.summary.logDescription)")
+        }
+
+        // 4. Quiet handheld micro-tremor EVEN FLAT (gyro p2p ~18-24 LSB, 2-10Hz tremor,
+        //    far below legacy 45 LSB delta threshold) -> MUST return .active quickly!
+        var flatHand = JoyConProtocol.PreSleepIMUChecker(startedAt: 0, rounds: 3, roundSeconds: 5.33)
+        var flatHandVerdict: JoyConProtocol.IMUVerdict = .pending
+        var detectedAt = 0.0
+        for step in 1...600 {
+            let now = Double(step) * dt
+            let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                let ft = now + Double(k) * (dt / 3.0)
+                let tremorG = 7.5 * sin(2.0 * .pi * 5.5 * ft) + 2.5 * sin(2.0 * .pi * 9.0 * ft)
+                return JoyConProtocol.IMUSample(
+                    ax: clampI16(Double(noise(6))),
+                    ay: clampI16(Double(noise(6))),
+                    az: clampI16(4096.0 + Double(noise(6))),
+                    gx: clampI16(185.0 + tremorG + Double(noise(2))),
+                    gy: clampI16(-92.0 + Double(noise(2))),
+                    gz: clampI16(41.0 + Double(noise(2)))
+                )
+            }
+            flatHandVerdict = flatHand.observe(bytes: makeIMUPacket(frames: frames), now: now)
+            if flatHandVerdict != .pending { detectedAt = now; break }
+        }
+        try assertTrue(flatHandVerdict == .active && flatHand.summary.reason == "tremor",
+                       "quiet handheld tremor missed: \(flatHand.summary.logDescription)")
+        try assertTrue(detectedAt <= 2.5, "quiet handheld tremor took too long (\(detectedAt)s)")
+
+        // 5. Tilted handheld grip (~35 deg) with ultra-subtle micro-tremor (gyro_std ~3.8 LSB,
+        //    below flat 4.2 threshold, above tilted 3.4 threshold):
+        //    - allowTiltBoost=true -> MUST stay awake (.active, tilt_boost=on)
+        //    - allowTiltBoost=false (past 2.5x idle cap) -> MUST sleep (.idle, tilt_boost=off)
+        func runTiltedTest(allowTiltBoost: Bool, tremorAmp: Double) -> JoyConProtocol.IMUSummary {
+            var checker = JoyConProtocol.PreSleepIMUChecker(
+                startedAt: 0, rounds: 3, roundSeconds: 5.33, allowTiltBoost: allowTiltBoost
+            )
+            for step in 1...1050 {
+                let now = Double(step) * dt
+                let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                    let ft = now + Double(k) * (dt / 3.0)
+                    let tremorG = tremorAmp * sin(2.0 * .pi * 6.0 * ft)
+                    // Gravity tilted ~35 deg from Z axis: az≈3355, ax≈2349 (|g|≈4096)
+                    return JoyConProtocol.IMUSample(
+                        ax: clampI16(2349.0 + Double(noise(5))),
+                        ay: clampI16(Double(noise(5))),
+                        az: clampI16(3355.0 + Double(noise(5))),
+                        gx: clampI16(185.0 + tremorG + Double(noise(1))),
+                        gy: clampI16(-92.0 + Double(noise(1))),
+                        gz: clampI16(41.0 + Double(noise(1)))
+                    )
+                }
+                if checker.observe(bytes: makeIMUPacket(frames: frames), now: now) != .pending { break }
+            }
+            return checker.summary
+        }
+        let tiltedHand = runTiltedTest(allowTiltBoost: true, tremorAmp: 5.4) // std ~ 3.85
+        try assertTrue(tiltedHand.verdict == .active && tiltedHand.tiltBoostUsed && tiltedHand.tiltDegrees >= 30.0,
+                       "tilted handheld boost failed: \(tiltedHand.logDescription)")
+        let tiltedCapped = runTiltedTest(allowTiltBoost: false, tremorAmp: 5.4)
+        try assertTrue(tiltedCapped.verdict == .idle && !tiltedCapped.tiltBoostUsed,
+                       "tilted boost cap failed to sleep: \(tiltedCapped.logDescription)")
+        let tiltedProppedStationary = runTiltedTest(allowTiltBoost: true, tremorAmp: 0.0)
+        try assertTrue(tiltedProppedStationary.verdict == .idle,
+                       "stationary controller propped at 35 deg failed to sleep: \(tiltedProppedStationary.logDescription)")
+
+        // 6. Ultra-still handheld slow breathing / wrist-tilt drift (~0.5 deg over 6s = 36 LSB accel drift,
+        //    with tiny high-frequency jitter well below std threshold) -> MUST detect via drift!
+        var driftChecker = JoyConProtocol.PreSleepIMUChecker(startedAt: 0, rounds: 3, roundSeconds: 5.33)
+        var driftVerdict: JoyConProtocol.IMUVerdict = .pending
+        for step in 1...600 {
+            let now = Double(step) * dt
+            let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                let ft = now + Double(k) * (dt / 3.0)
+                let slowTilt = 22.0 * sin(2.0 * .pi * 0.16 * ft) // 44 LSB p2p breathing wave
+                return JoyConProtocol.IMUSample(
+                    ax: clampI16(slowTilt + Double(noise(4))),
+                    ay: clampI16(Double(noise(4))),
+                    az: clampI16(4096.0 + Double(noise(4))),
+                    gx: clampI16(185.0 + Double(noise(2))),
+                    gy: clampI16(-92.0 + Double(noise(2))),
+                    gz: clampI16(41.0 + Double(noise(2)))
+                )
+            }
+            driftVerdict = driftChecker.observe(bytes: makeIMUPacket(frames: frames), now: now)
+            if driftVerdict != .pending { break }
+        }
+        try assertTrue(driftVerdict == .active && driftChecker.summary.reason == "drift",
+                       "slow breathing/wrist drift missed: \(driftChecker.summary.logDescription)")
+
+        // 7. Deliberate gross shake / pickup -> MUST detect rapidly.
+        var shakeChecker = JoyConProtocol.PreSleepIMUChecker(startedAt: 0, rounds: 3, roundSeconds: 5.33)
+        var shakeVerdict: JoyConProtocol.IMUVerdict = .pending
+        for step in 1...120 {
+            let now = Double(step) * dt
+            let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                let ft = now + Double(k) * (dt / 3.0)
+                return JoyConProtocol.IMUSample(
+                    ax: clampI16(400.0 * sin(2.0 * .pi * 3.0 * ft)),
+                    ay: 0, az: 4096,
+                    gx: clampI16(350.0 * sin(2.0 * .pi * 3.0 * ft)),
+                    gy: 0, gz: 0
+                )
+            }
+            shakeVerdict = shakeChecker.observe(bytes: makeIMUPacket(frames: frames), now: now)
+            if shakeVerdict != .pending { break }
+        }
+        try assertTrue(shakeVerdict == .active, "gross shake missed: \(shakeChecker.summary.logDescription)")
+        print("  ok   180Hz pre-sleep IMU (desk, desk-bump, handheld tremor, tilt boost/cap, breathing drift)")
+    }
+
+    static func testWarningBuzzRescueAndSleepCombos(_ config: [String: Any]) throws {
+        var rng: UInt64 = 0x2026120955551234
+        func noise(_ bound: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Int((rng >> 33) % UInt64(bound * 2 + 1)) - bound
+        }
+        func deskPacket() -> [UInt8] {
+            let frames = (0..<3).map { _ in
+                JoyConProtocol.IMUSample(
+                    ax: clampI16(Double(noise(5))),
+                    ay: clampI16(Double(noise(5))),
+                    az: clampI16(4096.0 + Double(noise(5))),
+                    gx: clampI16(120.0 + Double(noise(2))),
+                    gy: clampI16(-60.0 + Double(noise(2))),
+                    gz: clampI16(25.0 + Double(noise(2)))
+                )
+            }
+            return makeIMUPacket(frames: frames)
+        }
+        func violentMotorBuzzPacket(_ idx: Int) -> [UInt8] {
+            let sign: Double = (idx % 2 == 0) ? 1.0 : -1.0
+            let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                let s = (k % 2 == 0) ? sign : -sign
+                return JoyConProtocol.IMUSample(
+                    ax: clampI16(s * 3400.0), ay: clampI16(-s * 2800.0), az: clampI16(4096.0 + s * 2200.0),
+                    gx: clampI16(s * 1900.0), gy: clampI16(-s * 1500.0), gz: clampI16(s * 1200.0)
+                )
+            }
+            return makeIMUPacket(frames: frames)
+        }
+
+        func makeProcessor() -> (JoyConDeviceProcessor, () -> [[UInt8]], () -> [String]) {
+            let out = MockKeyDispatcher()
+            let mapper = NativeKeyMapper(
+                side: .right, config: config, output: out,
+                clock: { 0 }, sleepMicros: { _ in }, keyRepeatProvider: { (0.375, 0.09) }
+            )
+            var sent: [[UInt8]] = []
+            var logs: [String] = []
+            let proc = JoyConDeviceProcessor(
+                side: .right,
+                mapper: mapper,
+                sendReport: { sent.append($0); return true },
+                onInput: { _, _ in },
+                onStateChange: { _ in },
+                log: { logs.append($0) },
+                sleepMicros: { _ in }
+            )
+            return (proc, { sent }, { logs })
+        }
+
+        let dt = 1.0 / 60.0
+
+        // --- Combo 1A: IMU=true, Buzz=true | Desk stationary + massive motor spikes during buzz & settle -> MUST sleep ---
+        do {
+            let (proc, sent, logs) = makeProcessor()
+            var now = 100.0
+            let settings = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 1.0,
+                                             idleSleepIMUEnabled: true, idleSleepBuzzEnabled: true)
+            proc.handleAttached(now: now)
+            deskPacket().withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
+            now = 140.0
+            for _ in 0..<1150 {
+                now += dt
+                let slept = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                try assertTrue(!slept, "slept prematurely before warning buzz")
+                if proc.sleepPhaseLabel == "warningBuzzing" { break }
+            }
+            try assertTrue(proc.sleepPhaseLabel == "warningBuzzing" && proc.isIMUEnabled,
+                           "never reached warningBuzzing: \(proc.sleepPhaseLabel)")
+            try assertTrue(logs().contains { $0.contains("pre-sleep IMU check:") && $0.contains("gyro_range=") && $0.contains("gyro_std=") },
+                           "missing 1-line pre-sleep IMU summary log")
+
+            let buzzStart = now
+            var sawSettling = false
+            var sawRescue = false
+            var slept = false
+            for idx in 0..<400 {
+                now += dt
+                // Violent motor spikes during entire 0.12s buzz + first 0.32s of 0.35s settle!
+                let pkt = (now - buzzStart) < 0.44 ? violentMotorBuzzPacket(idx) : deskPacket()
+                slept = pkt.withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                if proc.sleepPhaseLabel == "warningSettling" { sawSettling = true }
+                if proc.sleepPhaseLabel == "warningRescue" { sawRescue = true }
+                if slept { break }
+            }
+            try assertTrue(sawSettling && sawRescue, "missed buzz->settle->rescue phase transition")
+            try assertTrue(slept && proc.asleep && !proc.isIMUEnabled,
+                           "desk controller failed to sleep after buzz+settle+rescue; phase=\(proc.sleepPhaseLabel)")
+            let rumbles = sent().filter { $0.first == 0x10 }
+            try assertTrue(rumbles.count == 2
+                           && Array(rumbles[0][2..<10]) == JoyConProtocol.buzzRumble
+                           && Array(rumbles[1][2..<10]) == JoyConProtocol.neutralRumble,
+                           "expected exactly 1 warning buzz pair (no duplicate sleep buzz), got \(rumbles.count)")
+            let imuOff = sent().filter { $0.first == 0x01 && $0[10] == 0x40 && $0[11] == 0x00 }
+            let hciSleep = sent().filter { $0.first == 0x01 && $0[10] == 0x06 && $0[11] == 0x00 }
+            try assertTrue(imuOff.count == 1 && hciSleep.count == 1, "expected 1 IMU off & 1 HCI sleep")
+            try assertTrue(logs().contains { $0.contains("warning rescue remained idle") && $0.contains("gyro_std=") },
+                           "missing rescue idle diagnostic log")
+        }
+
+        // --- Combo 1B: IMU=true, Buzz=true | Quiet handheld micro-tremor during 4.5s rescue window -> cancels sleep! ---
+        do {
+            let (proc, sent, logs) = makeProcessor()
+            var now = 100.0
+            let settings = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 1.0,
+                                             idleSleepIMUEnabled: true, idleSleepBuzzEnabled: true)
+            proc.handleAttached(now: now)
+            deskPacket().withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
+            now = 140.0
+            for _ in 0..<1200 {
+                now += dt
+                _ = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                if proc.sleepPhaseLabel == "warningRescue" { break }
+            }
+            try assertTrue(proc.sleepPhaseLabel == "warningRescue", "failed to enter warningRescue for tremor test")
+            var rescued = false
+            for step in 0..<180 {
+                now += dt
+                let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                    let ft = Double(step) * dt + Double(k) * (dt / 3.0)
+                    let tremorG = 7.5 * sin(2.0 * .pi * 5.5 * ft)
+                    return JoyConProtocol.IMUSample(
+                        ax: 0, ay: 0, az: 4096,
+                        gx: clampI16(120.0 + tremorG + Double(noise(2))),
+                        gy: -60, gz: 25
+                    )
+                }
+                let slept = makeIMUPacket(frames: frames).withUnsafeBufferPointer {
+                    proc.processReport($0, settings: settings, now: now)
+                }
+                try assertTrue(!slept, "slept despite handheld tremor in rescue window")
+                if proc.sleepPhaseLabel == "monitoring" { rescued = true; break }
+            }
+            try assertTrue(rescued && !proc.isIMUEnabled, "quiet tremor failed to rescue")
+            try assertTrue(!sent().contains { $0.first == 0x01 && $0[10] == 0x06 }, "sent 0x06 after tremor rescue")
+            try assertTrue(logs().contains { $0.contains("warning rescue motion detected") && $0.contains("reason=tremor") },
+                           "missing tremor rescue log")
+        }
+
+        // --- Safety Cap Integration: tilted 35 deg + subtle hum stays awake twice (tilt_boost=on),
+        //     then drops tilt_boost after 2.5x idleSleepSeconds without real input and sleeps! ---
+        do {
+            let (proc, _, logs) = makeProcessor()
+            var now = 100.0
+            let settings = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 1.0,
+                                             idleSleepIMUEnabled: true, idleSleepBuzzEnabled: false)
+            proc.handleAttached(now: now)
+            func tiltedHumPacket(_ t: Double) -> [UInt8] {
+                let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                    let ft = t + Double(k) * (dt / 3.0)
+                    // std ~ 3.85: above tilted 3.4, below flat 4.2
+                    let hum = 5.4 * sin(2.0 * .pi * 6.0 * ft)
+                    return JoyConProtocol.IMUSample(
+                        ax: clampI16(2349.0 + Double(noise(4))),
+                        ay: clampI16(Double(noise(4))),
+                        az: clampI16(3355.0 + Double(noise(4))),
+                        gx: clampI16(120.0 + hum + Double(noise(1))),
+                        gy: -60, gz: 25
+                    )
+                }
+                return makeIMUPacket(frames: frames)
+            }
+            tiltedHumPacket(now).withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
+
+            // Cycle 1 (~40s since real input < 150s): tilt_boost=on -> stays awake
+            now = 140.0
+            for _ in 0..<250 {
+                now += dt
+                let slept = tiltedHumPacket(now).withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                try assertTrue(!slept, "cycle 1 slept while tilt_boost should be active")
+                if logs().contains(where: { $0.contains("staying awake") }) { break }
+            }
+            try assertTrue(logs().contains { $0.contains("tilt_boost=on") && $0.contains("staying awake") },
+                           "cycle 1 did not stay awake with tilt_boost=on")
+
+            // Cycle 3 (>150s = 2.5 * 60s since lastRealInputAt=100): tilt_boost=off -> MUST sleep!
+            now = 260.0
+            var slept = false
+            for _ in 0..<1150 {
+                now += dt
+                slept = tiltedHumPacket(now).withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                if slept { break }
+            }
+            try assertTrue(slept && !proc.isIMUEnabled, "tilted safety cap did not sleep past 2.5x idle")
+            try assertTrue(logs().contains { $0.contains("tilt_boost=off") && $0.contains("verdict=idle") },
+                           "missing tilt_boost=off idle log")
+        }
+
+        // --- Combo 1B: IMU=true, Buzz=true | User flicks wrist during 4.5s rescue window -> cancels sleep! ---
+        do {
+            let (proc, sent, logs) = makeProcessor()
+            var now = 100.0
+            let settings = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 1.0,
+                                             idleSleepIMUEnabled: true, idleSleepBuzzEnabled: true)
+            proc.handleAttached(now: now)
+            deskPacket().withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
+            now = 140.0
+            for _ in 0..<1100 {
+                now += dt
+                _ = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                if proc.sleepPhaseLabel == "warningBuzzing" { break }
+            }
+            // Advance past buzz (0.12s) + settle (0.35s) with desk noise
+            for _ in 0..<40 {
+                now += dt
+                _ = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                if proc.sleepPhaseLabel == "warningRescue" { break }
+            }
+            try assertTrue(proc.sleepPhaseLabel == "warningRescue", "failed to enter warningRescue")
+
+            // 0.5s into rescue window, user feels buzz and flicks wrist gently (~110 LSB swing over 4 frames)
+            for _ in 0..<30 {
+                now += dt
+                _ = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+            }
+            var rescued = false
+            for k in 0..<6 {
+                now += dt
+                let g = Int16(120 + k * 24)
+                let f = JoyConProtocol.IMUSample(ax: 0, ay: 0, az: 4096, gx: g, gy: -60, gz: 25)
+                let slept = makeIMUPacket(frames: [f, f, f]).withUnsafeBufferPointer {
+                    proc.processReport($0, settings: settings, now: now)
+                }
+                try assertTrue(!slept, "slept instead of rescuing")
+                if proc.sleepPhaseLabel == "monitoring" { rescued = true; break }
+            }
+            try assertTrue(rescued && !proc.isIMUEnabled && !proc.asleep, "rescue twitch did not cancel sleep")
+            try assertTrue(!sent().contains { $0.first == 0x01 && $0[10] == 0x06 }, "must not send 0x06 after rescue")
+            try assertTrue(logs().contains { $0.contains("warning rescue motion detected") && $0.contains("rescue_twitch") },
+                           "missing rescue cancel log")
+        }
+
+        // --- Combo 1C: Button press mid-buzz, mid-settle, and mid-rescue immediately cancels sleep & turns IMU off ---
+        for targetPhase in ["warningBuzzing", "warningSettling", "warningRescue"] {
+            let (proc, sent, logs) = makeProcessor()
+            var now = 100.0
+            let settings = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 1.0,
+                                             idleSleepIMUEnabled: true, idleSleepBuzzEnabled: true)
+            proc.handleAttached(now: now)
+            deskPacket().withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
+            now = 140.0
+            for _ in 0..<1200 {
+                now += dt
+                _ = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                if proc.sleepPhaseLabel == targetPhase { break }
+            }
+            try assertTrue(proc.sleepPhaseLabel == targetPhase, "never reached \(targetPhase)")
+            now += dt
+            let pressA = makeIMUPacket(
+                frames: [JoyConProtocol.IMUSample(ax: 0, ay: 0, az: 4096, gx: 0, gy: 0, gz: 0)],
+                buttonByte3: 1 << 3
+            )
+            let slept = pressA.withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+            try assertTrue(!slept && proc.sleepPhaseLabel == "monitoring" && !proc.isIMUEnabled,
+                           "button press during \(targetPhase) failed to cancel cleanly")
+            try assertTrue(!sent().contains { $0.first == 0x01 && $0[10] == 0x06 }, "sent 0x06 after button cancel")
+            try assertTrue(logs().contains { $0.contains("sleep warning cancelled by user input") },
+                           "missing user-input cancel log for \(targetPhase)")
+        }
+
+        // --- Combo 2: IMU=true, Buzz=false -> IMU check then direct sleep, 0 rumble packets ---
+        do {
+            let (proc, sent, _) = makeProcessor()
+            var now = 100.0
+            let settings = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 1.0,
+                                             idleSleepIMUEnabled: true, idleSleepBuzzEnabled: false)
+            proc.handleAttached(now: now)
+            deskPacket().withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
+            now = 140.0
+            var slept = false
+            for _ in 0..<1100 {
+                now += dt
+                slept = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                if slept { break }
+            }
+            try assertTrue(slept && !proc.isIMUEnabled, "IMU=true/Buzz=false failed to sleep")
+            try assertTrue(sent().filter { $0.first == 0x10 }.isEmpty, "IMU=true/Buzz=false emitted rumble")
+            try assertTrue(sent().contains { $0.first == 0x01 && $0[10] == 0x40 && $0[11] == 0x01 }, "missing IMU on")
+            try assertTrue(sent().contains { $0.first == 0x01 && $0[10] == 0x40 && $0[11] == 0x00 }, "missing IMU off")
+        }
+
+        // --- Combo 3: IMU=false, Buzz=true -> no IMU, long buzz then sleep ---
+        do {
+            let (proc, sent, _) = makeProcessor()
+            var now = 100.0
+            let settings = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 1.0,
+                                             idleSleepIMUEnabled: false, idleSleepBuzzEnabled: true)
+            proc.handleAttached(now: now)
+            deskPacket().withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
+            now = 161.0
+            let slept = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+            try assertTrue(slept, "IMU=false/Buzz=true failed to sleep")
+            try assertTrue(sent().filter { $0.first == 0x01 && $0[10] == 0x40 }.isEmpty, "IMU=false sent 0x40")
+            try assertTrue(sent().filter { $0.first == 0x10 }.count == 2, "IMU=false/Buzz=true missing long buzz")
+            try assertTrue(sent().contains { $0.first == 0x01 && $0[10] == 0x06 }, "missing 0x06")
+        }
+
+        // --- Combo 4: IMU=false, Buzz=false -> direct sleep, 0 IMU & 0 rumble ---
+        do {
+            let (proc, sent, _) = makeProcessor()
+            var now = 100.0
+            let settings = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 1.0,
+                                             idleSleepIMUEnabled: false, idleSleepBuzzEnabled: false)
+            proc.handleAttached(now: now)
+            deskPacket().withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
+            now = 161.0
+            let slept = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+            try assertTrue(slept, "IMU=false/Buzz=false failed to sleep")
+            try assertTrue(sent().filter { $0.first == 0x01 && $0[10] == 0x40 }.isEmpty, "IMU=false sent 0x40")
+            try assertTrue(sent().filter { $0.first == 0x10 }.isEmpty, "Buzz=false sent rumble")
+            try assertTrue(sent().contains { $0.first == 0x01 && $0[10] == 0x06 }, "missing 0x06")
+        }
+
+        print("  ok   warning buzz + 0.35s settle + 4.5s rescue window & all 4 (IMU, Buzz) combos")
+    }
+
+    static func testRandomizedIMUSleepProperties100Traces(_ config: [String: Any]) throws {
+        var rng: UInt64 = 0xDEADBEEF20261209
+        func nextInt(_ mod: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Int((rng >> 33) % UInt64(mod))
+        }
+
+        for trial in 0..<100 {
+            let out = MockKeyDispatcher()
+            let mapper = NativeKeyMapper(
+                side: .right, config: config, output: out,
+                clock: { 0 }, sleepMicros: { _ in }, keyRepeatProvider: { (0.375, 0.09) }
+            )
+            var sent: [[UInt8]] = []
+            var failSend = false
+            let proc = JoyConDeviceProcessor(
+                side: .right,
+                mapper: mapper,
+                sendReport: { pkt in
+                    if failSend { return false }
+                    sent.append(pkt)
+                    return true
+                },
+                onInput: { _, _ in },
+                onStateChange: { _ in },
+                log: { _ in },
+                sleepMicros: { _ in }
+            )
+
+            var now = 10.0
+            proc.handleAttached(now: now)
+            var settings = NativeHIDSettings(
+                deadzone: 0.2,
+                stickMode: "4dir",
+                idleSleepMinutes: 0.2, // 12s for fast randomized coverage
+                idleSleepIMUEnabled: nextInt(4) != 0,
+                idleSleepBuzzEnabled: nextInt(2) == 0
+            )
+            let isTilted = nextInt(2) == 0
+            let tremorAmp = Double(nextInt(14))
+            var slept = false
+
+            for step in 0..<260 {
+                now += 0.05
+                if step == 40 && nextInt(5) == 0 {
+                    settings.idleSleepIMUEnabled.toggle()
+                }
+                if step == 80 && nextInt(5) == 0 {
+                    settings.idleSleepMinutes = (nextInt(2) == 0) ? 0.0 : 0.2
+                }
+                failSend = (nextInt(40) == 0)
+
+                let pressBtn: UInt8 = (step == 150 && nextInt(4) == 0) ? (1 << 3) : 0
+                let frames = (0..<3).map { k -> JoyConProtocol.IMUSample in
+                    let ft = now + Double(k) * 0.005
+                    let az: Double = isTilted ? 3355.0 : 4096.0
+                    let ax: Double = isTilted ? 2349.0 : 0.0
+                    return JoyConProtocol.IMUSample(
+                        ax: clampI16(ax + Double(nextInt(9) - 4)),
+                        ay: clampI16(Double(nextInt(9) - 4)),
+                        az: clampI16(az + Double(nextInt(9) - 4)),
+                        gx: clampI16(tremorAmp * sin(2.0 * .pi * 5.0 * ft) + Double(nextInt(5) - 2)),
+                        gy: clampI16(Double(nextInt(5) - 2)),
+                        gz: clampI16(Double(nextInt(5) - 2))
+                    )
+                }
+                let pkt = makeIMUPacket(frames: frames, buttonByte3: pressBtn)
+                slept = pkt.withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
+                if step % 3 == 0 && !slept {
+                    _ = proc.tick(now: now)
+                }
+
+                // Core invariant: monitoring state NEVER leaves IMU enabled.
+                if proc.sleepPhaseLabel == "monitoring" {
+                    try assertTrue(!proc.isIMUEnabled, "trial \(trial) step \(step): IMU leaked in monitoring")
+                }
+                if slept {
+                    try assertTrue(!proc.isIMUEnabled && proc.asleep, "trial \(trial): slept with IMU still on")
+                    let lastSub = sent.last { $0.first == 0x01 }
+                    try assertTrue(lastSub != nil && lastSub![10] == 0x06, "trial \(trial): last subcmd before sleep wasn't 0x06")
+                    break
+                }
+            }
+            if !slept {
+                proc.handleDetached(isSleep: false, now: now)
+                try assertTrue(!proc.isIMUEnabled && proc.sleepPhaseLabel == "monitoring",
+                               "trial \(trial): detach left IMU or sleepPhase dirty")
+            }
+        }
+        print("  ok   100 randomized IMU + warning-rescue traces (zero IMU leaks, clean transitions)")
     }
 
     static func testShortLongMutualExclusionUnderTimeout(_ config: [String: Any]) throws {

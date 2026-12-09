@@ -9,7 +9,12 @@
 - **彻底移除 24 MiB PyInstaller Python 子进程与 Unix socket IPC。** 新增 `JoyConProtocol.swift`、`NativeKeyOutput.swift`、`NativeKeyMapper.swift`、`NativeJoyConHIDManager.swift` 与 `NativeRuntimeEngine.swift`，直接在同一进程内通过 `IOKit.hid` `IOHIDManager` 回调驱动状态机并调用 `CoreGraphics` 合成按键
 - **从根源消灭整类跨进程故障。** 不再有 `input.sock` `SIGPIPE`、不再有孤儿 Runtime、不再有 `hidapi` C 层多线程堆损坏、不再有 `command.json` 轮询超时、不再有 Intel Hardened Runtime `ctypes` W^X 权限问题；首次从 `v0.2.x` 升级启动时仍自动清理旧版残留 Python 进程
 - **实测性能提升 200×+。** `press+release` 均值 `66.2µs → 0.322µs`（~205× 提速，310 万 pairs/s），端到端 `0x30` 报文 → `CGEvent` `0.675µs`（零堆分配），未连手柄空载 CPU 唤醒降至 **0 次/秒**，配置热重载 `< 0.5ms`；单二进制交叉编译即产出 Universal（`arm64 + x86_64`）包体
-- **完整保留全部既有功能与 `user.json` 兼容。** 左右手柄镜像映射、`passthrough`（直读 `CFPreferences` 系统连发速率）、`short_long` / `double_tap` / `multi_trigger`、`app_switch_mode`、原生 `CGWindowList` + AX 窗口循环、`focus_input`、截图防误贴、自定义脚本（`ScriptRunner` 独立进程组）、多轮体感防误睡、非阻塞长短震、休眠后按任意键即刻秒醒、8 MiB 在线日志轮转与毫秒时间戳
+- **完整保留全部既有功能与 `user.json` 兼容。** 左右手柄镜像映射、`passthrough`（直读 `CFPreferences` 系统连发速率）、`short_long` / `double_tap` / `multi_trigger`、`app_switch_mode`、原生 `CGWindowList` + AX 窗口循环、`focus_input`、截图防误贴、自定义脚本（`ScriptRunner` 独立进程组）、休眠后按任意键即刻秒醒、8 MiB 在线日志轮转与毫秒时间戳
+
+### 优化（握持防误休眠升级）
+
+- **180Hz 全量体感握持检测（区分「平放桌面」与「安静握在手里」）。** 停止旧版 0.25s 降频丢帧，改为零堆分配读取 `0x30` 报文全部 3 帧 IMU 数据（180Hz），按 0.4s 子窗口综合计算陀螺仪/加速度计标准差（捕捉 2–10Hz 生理微颤）与去极值子窗口均值慢漂移（捕捉呼吸与手腕慢倾），天然免疫单次碰桌脉冲（即便脉冲跨子窗口边界），并结合重力姿态角在斜握时提高灵敏度（附带 `2.5×` 空闲时长上限，防止斜靠杂物永不休眠）；每次睡前检查结束输出 1 行 `[INFO]` 可标定诊断摘要（`gyro_range/std`、`accel_range/std`、`drift`、`tilt_deg`、`rounds`、`samples`）
+- **「休眠前震动提醒」升级为「预警轻震 + 0.35s 余震静默 + 4.5s 续命窗口」。** 同时开启握持防误休眠与震动提醒时，判定疑似静置后先发 0.12s 非阻塞预警轻震，停震后严格静默忽略 0.35s 马达余震（杜绝桌面震动死循环），随后开启 4.5s 续命窗口：握在手里微动一下或按任意键即刻取消休眠并重置计时，仍完全静止则关闭 IMU 并正式发送 `0x06` 休眠；完整兼容单开 IMU 或单开震动的所有组合配置
 
 ## [0.2.5] — 2026-12-09
 

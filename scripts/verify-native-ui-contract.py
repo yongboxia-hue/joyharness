@@ -739,6 +739,10 @@ for side_label, array_name, py_table in (
               f"JoyConProtocol.{array_name} drifted from Python {side_label} button bit table",
               f"swift={found} python={py_table}")
 
+swift_hid = read("macos", "JoyHarnessNative", "NativeJoyConHIDManager.swift")
+check("forEachIMUSample" in swift_proto and "warningSettling" in swift_hid and "warningRescue" in swift_hid,
+      "v0.3.0 handheld IMU guard lost 180Hz 3-frame sampling or post-buzz settle/rescue window")
+
 # --------------------------------------------------------------------------
 if FAILURES:
     print(f"Native UI contract verification FAILED ({len(FAILURES)} of {CHECKS} checks):")

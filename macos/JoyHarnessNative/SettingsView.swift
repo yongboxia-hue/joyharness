@@ -187,8 +187,10 @@ struct SettingsView: View {
                             Divider().padding(.leading, 47).padding(.vertical, 12)
                             InfoRow(
                                 symbol: "waveform",
-                                title: String(localized: "休眠前长震提醒"),
-                                detail: String(localized: "进入休眠前长震一下，和长按时的短震区分开。"),
+                                title: String(localized: "休眠前震动提醒"),
+                                detail: state.idleSleepImuEnabled
+                                    ? String(localized: "快休眠前先轻震提醒，4–5 秒内握在手里微动一下或按任意键就能取消休眠。")
+                                    : String(localized: "进入休眠前长震一下，和长按时的短震区分开。"),
                                 tint: .secondary,
                                 trailing: AnyView(
                                     Toggle("", isOn: Binding(

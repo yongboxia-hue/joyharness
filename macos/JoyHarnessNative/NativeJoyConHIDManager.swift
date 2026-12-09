@@ -35,12 +35,21 @@ struct NativeHIDSettings: Sendable, Equatable {
 /// Hardware-independent per-controller report processor (driven either by real
 /// `IOHIDDeviceRegisterInputReportCallback` or directly by unit/property tests).
 final class JoyConDeviceProcessor {
+    private enum SleepPhase {
+        case monitoring
+        case preSleepIMU(JoyConProtocol.PreSleepIMUChecker)
+        case warningBuzzing(buzzEndAt: TimeInterval, settleSeconds: TimeInterval, rescueSeconds: TimeInterval, allowTiltBoost: Bool)
+        case warningSettling(settleEndAt: TimeInterval, rescueSeconds: TimeInterval, allowTiltBoost: Bool)
+        case warningRescue(JoyConProtocol.PreSleepIMUChecker)
+    }
+
     let side: JoyConProtocol.Side
     private let mapper: NativeKeyMapper
     private let sendReport: ([UInt8]) -> Bool
     private let onInput: (String, String) -> Void
     private let onStateChange: (ControllerStatus) -> Void
     private let log: (String) -> Void
+    private let sleepMicros: (UInt32) -> Void
 
     private var commandCounter: UInt8 = 0
     private var prevButtonMask: UInt16 = 0
@@ -52,11 +61,13 @@ final class JoyConDeviceProcessor {
     private var connectedAt: TimeInterval = 0
     private var lastReportAt: TimeInterval = 0
     private var lastActivityAt: TimeInterval = 0
+    private var lastRealInputAt: TimeInterval = 0
     private var initRetries = 0
     private var lastInitAttemptAt: TimeInterval = 0
 
     private var buzzStopAt: TimeInterval?
-    private var imuChecker: JoyConProtocol.PreSleepIMUChecker?
+    private var imuEnabled = false
+    private var sleepPhase: SleepPhase = .monitoring
     private var lastPublishedStatus = ControllerStatus()
     private(set) var asleep = false
     private(set) var sleepUntil: TimeInterval = 0
@@ -67,7 +78,8 @@ final class JoyConDeviceProcessor {
         sendReport: @escaping ([UInt8]) -> Bool,
         onInput: @escaping (String, String) -> Void,
         onStateChange: @escaping (ControllerStatus) -> Void,
-        log: @escaping (String) -> Void
+        log: @escaping (String) -> Void,
+        sleepMicros: @escaping (UInt32) -> Void = { usleep($0) }
     ) {
         self.side = side
         self.mapper = mapper
@@ -75,9 +87,20 @@ final class JoyConDeviceProcessor {
         self.onInput = onInput
         self.onStateChange = onStateChange
         self.log = log
+        self.sleepMicros = sleepMicros
     }
 
     var currentStatus: ControllerStatus { lastPublishedStatus }
+    var isIMUEnabled: Bool { imuEnabled }
+    var sleepPhaseLabel: String {
+        switch sleepPhase {
+        case .monitoring: return "monitoring"
+        case .preSleepIMU: return "preSleepIMU"
+        case .warningBuzzing: return "warningBuzzing"
+        case .warningSettling: return "warningSettling"
+        case .warningRescue: return "warningRescue"
+        }
+    }
 
     func handleAttached(now: TimeInterval) {
         if asleep {
@@ -92,9 +115,11 @@ final class JoyConDeviceProcessor {
         connectedAt = now
         lastReportAt = now
         lastActivityAt = now
+        lastRealInputAt = now
         initRetries = 0
         lastInitAttemptAt = now
-        imuChecker = nil
+        imuEnabled = false
+        sleepPhase = .monitoring
         buzzStopAt = nil
 
         sendInitSubcommands()
@@ -108,7 +133,8 @@ final class JoyConDeviceProcessor {
         centerCount = 0
         baseline = nil
         sawStandardReport = false
-        imuChecker = nil
+        imuEnabled = false
+        sleepPhase = .monitoring
         buzzStopAt = nil
         if isSleep {
             asleep = true
@@ -156,10 +182,8 @@ final class JoyConDeviceProcessor {
         let stickChanged = handleStick(report, deadzone: settings.deadzone, stickMode: settings.stickMode)
         if btnChanged || stickChanged || prevButtonMask != 0 || prevDirection != nil {
             lastActivityAt = now
-            if imuChecker != nil {
-                _ = sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x00])
-                imuChecker = nil
-            }
+            lastRealInputAt = now
+            cancelSleepFlow(now: now, reason: "user input")
         }
 
         // Decode battery nibble (byte 2 >> 4).
@@ -173,69 +197,128 @@ final class JoyConDeviceProcessor {
         )
         publishStatus(status)
 
-        // Idle sleep evaluation (with optional multi-round pre-sleep IMU guard).
+        // Idle sleep evaluation: full-rate 180Hz IMU guard + warning buzz rescue window.
         let idleSleepSeconds = max(0.0, settings.idleSleepMinutes) * 60.0
         if idleSleepSeconds <= 0 || !settings.idleSleepIMUEnabled {
-            if imuChecker != nil {
-                _ = sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x00])
-                imuChecker = nil
-            }
+            cancelSleepFlow(now: now, reason: "settings changed")
         }
 
-        var shouldSleep = false
         if idleSleepSeconds > 0 {
             let idleElapsed = now - lastActivityAt
             if settings.idleSleepIMUEnabled {
                 let lead = min(JoyConProtocol.preSleepIMULeadSeconds, idleSleepSeconds * 0.4)
-                if imuChecker == nil && idleElapsed >= max(0.0, idleSleepSeconds - lead) {
-                    let roundSeconds = max(0.03, (lead * 0.8) / Double(JoyConProtocol.imuCheckRounds))
-                    let sampleInterval = min(JoyConProtocol.imuSampleInterval, roundSeconds / 4.0)
-                    if sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x01]) {
-                        imuChecker = JoyConProtocol.PreSleepIMUChecker(
-                            startedAt: now,
-                            rounds: JoyConProtocol.imuCheckRounds,
-                            roundSeconds: roundSeconds,
-                            sampleInterval: sampleInterval
-                        )
-                        log(String(format: "Raw Joy-Con (%@) starting %d-round pre-sleep IMU check (%.2fs/round)",
-                                   side.rawValue, JoyConProtocol.imuCheckRounds, roundSeconds))
-                    } else if idleElapsed > idleSleepSeconds {
-                        shouldSleep = true
+                let allowTiltBoost = (now - lastRealInputAt) < (idleSleepSeconds * JoyConProtocol.tiltBoostMaxIdleMultiplier)
+
+                // Advance non-blocking buzz -> settle -> rescue deadlines first.
+                advanceWarningTimers(now: now)
+
+                switch sleepPhase {
+                case .monitoring:
+                    if idleElapsed >= max(0.0, idleSleepSeconds - lead) {
+                        let roundSeconds = max(0.03, (lead * 0.8) / Double(JoyConProtocol.imuCheckRounds))
+                        if sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x01]) {
+                            imuEnabled = true
+                            let checker = JoyConProtocol.PreSleepIMUChecker(
+                                startedAt: now,
+                                rounds: JoyConProtocol.imuCheckRounds,
+                                roundSeconds: roundSeconds,
+                                mode: .preSleep,
+                                allowTiltBoost: allowTiltBoost
+                            )
+                            sleepPhase = .preSleepIMU(checker)
+                            log(String(
+                                format: "Raw Joy-Con (%@) starting %d-round pre-sleep IMU check (%.2fs/round, tilt_boost=%@)",
+                                side.rawValue,
+                                JoyConProtocol.imuCheckRounds,
+                                roundSeconds,
+                                allowTiltBoost ? "on" : "off"
+                            ))
+                        } else if idleElapsed > idleSleepSeconds {
+                            return performSleep(
+                                idleSleepSeconds: idleSleepSeconds,
+                                emitFinalBuzz: settings.idleSleepBuzzEnabled,
+                                now: now
+                            )
+                        }
                     }
-                }
-                if imuChecker != nil {
-                    switch imuChecker!.observe(report: report, now: now) {
+
+                case .preSleepIMU(var checker):
+                    switch checker.observe(report: report, now: now) {
                     case .active:
-                        _ = sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x00])
-                        imuChecker = nil
+                        let summary = checker.summary
+                        disableIMUIfNeeded()
+                        sleepPhase = .monitoring
                         lastActivityAt = now
-                        log("Raw Joy-Con (\(side.rawValue)) motion detected during pre-sleep check; staying awake")
+                        log("Raw Joy-Con (\(side.rawValue)) pre-sleep IMU check: \(summary.logDescription); staying awake")
                     case .idle:
-                        _ = sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x00])
-                        imuChecker = nil
-                        shouldSleep = true
+                        let summary = checker.summary
+                        log("Raw Joy-Con (\(side.rawValue)) pre-sleep IMU check: \(summary.logDescription)")
+                        if settings.idleSleepBuzzEnabled {
+                            // Keep IMU enabled through buzz -> settle -> rescue; all IMU
+                            // samples during buzz and settle are strictly ignored.
+                            let buzzSeconds = min(JoyConProtocol.warningBuzzSeconds, max(0.01, idleSleepSeconds * 0.1))
+                            let settleSeconds = min(JoyConProtocol.warningSettleSeconds, max(0.02, idleSleepSeconds * 0.15))
+                            let rescueSeconds = min(JoyConProtocol.warningRescueWindowSeconds, max(0.06, idleSleepSeconds * 0.25))
+                            stopBuzzIfDue(now: now, force: true)
+                            let buzzPacket = JoyConProtocol.buildRumbleReport(
+                                counter: nextCounter(),
+                                rumble: JoyConProtocol.buzzRumble
+                            )
+                            if sendReport(buzzPacket) {
+                                sleepPhase = .warningBuzzing(
+                                    buzzEndAt: now + buzzSeconds,
+                                    settleSeconds: settleSeconds,
+                                    rescueSeconds: rescueSeconds,
+                                    allowTiltBoost: allowTiltBoost
+                                )
+                                log(String(
+                                    format: "Raw Joy-Con (%@) warning buzz sent (%.2fs buzz + %.2fs settle + %.1fs rescue window)",
+                                    side.rawValue, buzzSeconds, settleSeconds, rescueSeconds
+                                ))
+                            } else {
+                                disableIMUIfNeeded()
+                                sleepPhase = .monitoring
+                                return performSleep(idleSleepSeconds: idleSleepSeconds, emitFinalBuzz: false, now: now)
+                            }
+                        } else {
+                            disableIMUIfNeeded()
+                            sleepPhase = .monitoring
+                            return performSleep(idleSleepSeconds: idleSleepSeconds, emitFinalBuzz: false, now: now)
+                        }
                     case .pending:
-                        break
+                        sleepPhase = .preSleepIMU(checker)
+                    }
+
+                case .warningBuzzing, .warningSettling:
+                    // Strictly ignore all IMU packets while motor is vibrating or
+                    // settling on a hard surface so residual buzz never cancels sleep.
+                    break
+
+                case .warningRescue(var rescueChecker):
+                    switch rescueChecker.observe(report: report, now: now) {
+                    case .active:
+                        let summary = rescueChecker.summary
+                        disableIMUIfNeeded()
+                        sleepPhase = .monitoring
+                        lastActivityAt = now
+                        log("Raw Joy-Con (\(side.rawValue)) warning rescue motion detected (\(summary.logDescription)); cancelling sleep")
+                    case .idle:
+                        let summary = rescueChecker.summary
+                        log("Raw Joy-Con (\(side.rawValue)) warning rescue remained idle (\(summary.logDescription)); sleeping")
+                        disableIMUIfNeeded()
+                        sleepPhase = .monitoring
+                        return performSleep(idleSleepSeconds: idleSleepSeconds, emitFinalBuzz: false, now: now)
+                    case .pending:
+                        sleepPhase = .warningRescue(rescueChecker)
                     }
                 }
             } else if idleElapsed > idleSleepSeconds {
-                shouldSleep = true
+                return performSleep(
+                    idleSleepSeconds: idleSleepSeconds,
+                    emitFinalBuzz: settings.idleSleepBuzzEnabled,
+                    now: now
+                )
             }
-        }
-
-        if shouldSleep {
-            stopBuzzIfDue(now: now, force: true)
-            let label = idleSleepSeconds >= 60
-                ? String(format: "%.0f min", idleSleepSeconds / 60.0)
-                : String(format: "%.0fs", idleSleepSeconds)
-            log("Raw Joy-Con (\(side.rawValue)) idle for \(label); asking it to sleep")
-            if settings.idleSleepBuzzEnabled {
-                emitBlockingBuzz(long: true)
-                usleep(useconds_t(JoyConProtocol.sleepBuzzSettleSeconds * 1_000_000))
-            }
-            let slept = sendSubcommand(JoyConProtocol.subcmdSetHCIState, payload: [JoyConProtocol.hciStateSleep])
-            handleDetached(isSleep: slept, now: now)
-            return slept
         }
 
         stopBuzzIfDue(now: now)
@@ -247,6 +330,7 @@ final class JoyConDeviceProcessor {
     /// and the device handle should be reset.
     @discardableResult
     func tick(now: TimeInterval) -> Bool {
+        advanceWarningTimers(now: now)
         stopBuzzIfDue(now: now)
         do { try mapper.poll() } catch { log("mapper.poll error (\(side.rawValue)): \(error.localizedDescription)") }
 
@@ -270,10 +354,85 @@ final class JoyConDeviceProcessor {
     }
 
     var needsFastTick: Bool {
-        buzzStopAt != nil || mapper.hasActiveTimers
+        if buzzStopAt != nil || mapper.hasActiveTimers { return true }
+        if case .monitoring = sleepPhase { return false }
+        return true
     }
 
     // MARK: - Helpers
+
+    private func advanceWarningTimers(now: TimeInterval) {
+        switch sleepPhase {
+        case let .warningBuzzing(buzzEndAt, settleSeconds, rescueSeconds, allowTiltBoost):
+            if now >= buzzEndAt {
+                _ = sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble))
+                sleepPhase = .warningSettling(
+                    settleEndAt: now + settleSeconds,
+                    rescueSeconds: rescueSeconds,
+                    allowTiltBoost: allowTiltBoost
+                )
+            }
+        case let .warningSettling(settleEndAt, rescueSeconds, allowTiltBoost):
+            if now >= settleEndAt {
+                let rescueChecker = JoyConProtocol.PreSleepIMUChecker(
+                    startedAt: now,
+                    rounds: 1,
+                    roundSeconds: rescueSeconds,
+                    mode: .rescue,
+                    allowTiltBoost: allowTiltBoost
+                )
+                sleepPhase = .warningRescue(rescueChecker)
+            }
+        case .monitoring, .preSleepIMU, .warningRescue:
+            break
+        }
+    }
+
+    private func cancelSleepFlow(now: TimeInterval, reason: String) {
+        switch sleepPhase {
+        case .monitoring:
+            return
+        case .preSleepIMU:
+            disableIMUIfNeeded()
+            sleepPhase = .monitoring
+        case .warningBuzzing:
+            _ = sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble))
+            disableIMUIfNeeded()
+            sleepPhase = .monitoring
+            log("Raw Joy-Con (\(side.rawValue)) sleep warning cancelled by \(reason); staying awake")
+        case .warningSettling, .warningRescue:
+            disableIMUIfNeeded()
+            sleepPhase = .monitoring
+            log("Raw Joy-Con (\(side.rawValue)) sleep warning cancelled by \(reason); staying awake")
+        }
+    }
+
+    private func disableIMUIfNeeded() {
+        guard imuEnabled else { return }
+        imuEnabled = false
+        _ = sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x00])
+    }
+
+    private func performSleep(
+        idleSleepSeconds: TimeInterval,
+        emitFinalBuzz: Bool,
+        now: TimeInterval
+    ) -> Bool {
+        stopBuzzIfDue(now: now, force: true)
+        disableIMUIfNeeded()
+        sleepPhase = .monitoring
+        let label = idleSleepSeconds >= 60
+            ? String(format: "%.0f min", idleSleepSeconds / 60.0)
+            : String(format: "%.0fs", idleSleepSeconds)
+        log("Raw Joy-Con (\(side.rawValue)) idle for \(label); asking it to sleep")
+        if emitFinalBuzz {
+            emitBlockingBuzz(long: true)
+            sleepMicros(UInt32(JoyConProtocol.sleepBuzzSettleSeconds * 1_000_000))
+        }
+        let slept = sendSubcommand(JoyConProtocol.subcmdSetHCIState, payload: [JoyConProtocol.hciStateSleep])
+        handleDetached(isSleep: slept, now: now)
+        return slept
+    }
 
     private func sendInitSubcommands() {
         _ = sendSubcommand(JoyConProtocol.subcmdSetReportMode, payload: [JoyConProtocol.standardInputReportID])
@@ -305,7 +464,7 @@ final class JoyConDeviceProcessor {
         let duration = long ? JoyConProtocol.longBuzzSeconds : JoyConProtocol.shortBuzzSeconds
         buzzStopAt = nil
         _ = sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.buzzRumble))
-        usleep(useconds_t(duration * 1_000_000))
+        sleepMicros(UInt32(duration * 1_000_000))
         _ = sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble))
     }
 
