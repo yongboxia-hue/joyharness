@@ -2,7 +2,7 @@
 
 本文件记录对使用者可见的变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [0.3.0] — 待真人硬件验收（未发布）
+## [0.3.0] — 2026-12-09
 
 ### 架构跃迁（方案 B：纯 Swift 原生 `IOKit` 单进程运行时）
 

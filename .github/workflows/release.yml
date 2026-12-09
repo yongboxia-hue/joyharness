@@ -14,16 +14,12 @@ permissions:
   contents: write
 
 jobs:
-  # The Intel runtime must be built on an Intel runner: pygame and hidapi
-  # publish no universal2 wheels, so PyInstaller emits one slice per
-  # architecture.
-  runtime-x86_64:
-    uses: ./.github/workflows/runtime-x86_64.yml
-
+  # v0.3.0+ uses the pure Swift single-process IOKit HID runtime, cross-compiled
+  # directly into a Universal (arm64 + x86_64) binary on macos-latest without
+  # needing an Intel runner or PyInstaller Python bundle.
   macos:
     name: Build, sign and release
     runs-on: macos-latest
-    needs: runtime-x86_64
 
     steps:
       - name: Checkout
@@ -85,25 +81,6 @@ jobs:
           fi
           echo "All eight release secrets are present."
 
-      - name: Set up Python
-        # Pinned: the runner's default Python has no prebuilt pygame wheel and
-        # tries to compile SDL from source.
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Fetch the x86_64 runtime
-        uses: actions/download-artifact@v4
-        with:
-          name: JoyHarnessRuntime-x86_64
-          path: build/runtime-x86_64
-
-      - name: Unpack it
-        # A tarball, so symlinks and executable bits survive the round trip --
-        # see the note in runtime-x86_64.yml.
-        run: tar -xzf build/runtime-x86_64/JoyHarnessRuntime-x86_64.tar.gz -C build/runtime-x86_64
-
       - name: Import the signing certificate
         # Into a keychain created for this run and deleted at the end, so the
         # key never touches the runner's login keychain. The runner itself is
@@ -153,7 +130,7 @@ jobs:
         # missing secret degrades to a warning rather than an outage, and the
         # assertion below is what actually catches it.
         env:
-          JOYHARNESS_RUNTIME_BUNDLE_X86_64: ${{ github.workspace }}/build/runtime-x86_64/JoyHarnessRuntime
+          JOYHARNESS_NATIVE_RUNTIME: "1"
           JOYHARNESS_NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
           JOYHARNESS_NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
           JOYHARNESS_NOTARY_TEAM_ID: "7WCWLLYJFQ"
@@ -177,6 +154,18 @@ jobs:
               exit 1
             }
           done
+          runtime_mode="$(plutil -extract JoyHarnessRuntimeMode raw -o - "$app/Contents/Info.plist" 2>/dev/null || true)"
+          echo "Runtime mode: $runtime_mode"
+          [ "$runtime_mode" = "native" ] || {
+            echo "Published v0.3.0+ DMG is not in native Swift runtime mode ($runtime_mode)." >&2
+            hdiutil detach "$mountpoint" -quiet
+            exit 1
+          }
+          otool -L "$app/Contents/MacOS/JoyHarness" | grep -q '/IOKit.framework/' || {
+            echo "Published binary is not linked against IOKit.framework." >&2
+            hdiutil detach "$mountpoint" -quiet
+            exit 1
+          }
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -d -r- "$app" | grep designated
           # A release asset must be notarized. Publishing one that is not

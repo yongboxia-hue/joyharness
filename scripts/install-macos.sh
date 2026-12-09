@@ -49,12 +49,21 @@ validate_app() {
   [ -x "$app_path/Contents/MacOS/JoyHarness" ] || { echo "Missing native executable." >&2; return 1; }
   # Refuse a bundle that cannot run here, rather than installing it and
   # letting the failure surface as a blank window later.
-  local host_runtime
-  host_runtime="$(joyharness_runtime_executable "$app_path" "$(uname -m)")"
-  [ -x "$host_runtime" ] || {
-    echo "This build has no $(uname -m) runtime: $host_runtime" >&2
-    return 1
-  }
+  local runtime_mode
+  runtime_mode="$(plutil -extract JoyHarnessRuntimeMode raw -o - "$plist" 2>/dev/null || echo python)"
+  if [ "$runtime_mode" = "native" ]; then
+    lipo -archs "$app_path/Contents/MacOS/JoyHarness" | grep -qw "$(uname -m)" || {
+      echo "This build has no $(uname -m) native executable slice." >&2
+      return 1
+    }
+  else
+    local host_runtime
+    host_runtime="$(joyharness_runtime_executable "$app_path" "$(uname -m)")"
+    [ -x "$host_runtime" ] || {
+      echo "This build has no $(uname -m) runtime: $host_runtime" >&2
+      return 1
+    }
+  fi
   [ "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" = "$EXPECTED_BUNDLE_ID" ] || {
     echo "Unexpected bundle identifier." >&2
     return 1

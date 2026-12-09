@@ -36,10 +36,11 @@ jobs:
           .venv/bin/python -m pip install -r requirements.txt
           .venv/bin/python -m unittest discover -s tests -v
 
-      - name: Native config store / input gateway / diagnostics checks
+      - name: Native config store / input gateway / Swift runtime / diagnostics checks
         run: |
           bash scripts/test-native-config-store.sh
           bash scripts/test-native-input-gateway.sh
+          bash scripts/test-native-runtime-engine.sh
           bash scripts/test-diagnostics-exporter.sh
           bash scripts/test-bundle-layout.sh
 
