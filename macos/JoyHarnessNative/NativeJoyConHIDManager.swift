@@ -62,6 +62,7 @@ final class JoyConDeviceProcessor {
     private var lastReportAt: TimeInterval = 0
     private var lastActivityAt: TimeInterval = 0
     private var lastRealInputAt: TimeInterval = 0
+    private var lastHostWriteAt: TimeInterval = 0
     private var initRetries = 0
     private var lastInitAttemptAt: TimeInterval = 0
 
@@ -116,17 +117,30 @@ final class JoyConDeviceProcessor {
         lastReportAt = now
         lastActivityAt = now
         lastRealInputAt = now
+        lastHostWriteAt = now
         initRetries = 0
         lastInitAttemptAt = now
         imuEnabled = false
         sleepPhase = .monitoring
         buzzStopAt = nil
 
-        sendInitSubcommands()
+        sendInitSubcommands(initialAttach: true, now: now)
         log("Raw Joy-Con (\(side.rawValue)) reader started (IOKit event-driven)")
     }
 
-    func handleDetached(isSleep: Bool = false, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    func handleDetached(
+        isSleep: Bool = false,
+        externalDisconnect: Bool = false,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        if externalDisconnect && !asleep && connectedAt > 0 {
+            let uptime = max(0.0, now - connectedAt)
+            let idleFor = max(0.0, now - lastRealInputAt)
+            log(String(
+                format: "Raw Joy-Con (%@) disconnected by controller/OS after %.0fs connected (%.0fs since last input)",
+                side.rawValue, uptime, idleFor
+            ))
+        }
         let oldMask = prevButtonMask
         prevButtonMask = 0
         prevDirection = nil
@@ -156,6 +170,7 @@ final class JoyConDeviceProcessor {
         let packet = JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.buzzRumble)
         if sendReport(packet) {
             buzzStopAt = now + duration
+            lastHostWriteAt = now
         } else {
             buzzStopAt = nil
         }
@@ -322,6 +337,7 @@ final class JoyConDeviceProcessor {
         }
 
         stopBuzzIfDue(now: now)
+        sendKeepAliveIfDue(now: now)
         do { try mapper.poll() } catch { log("mapper.poll error (\(side.rawValue)): \(error.localizedDescription)") }
         return false
     }
@@ -332,6 +348,7 @@ final class JoyConDeviceProcessor {
     func tick(now: TimeInterval) -> Bool {
         advanceWarningTimers(now: now)
         stopBuzzIfDue(now: now)
+        sendKeepAliveIfDue(now: now)
         do { try mapper.poll() } catch { log("mapper.poll error (\(side.rawValue)): \(error.localizedDescription)") }
 
         // Retry 0x03 0x30 init shortly after Bluetooth connect in case the stack
@@ -339,7 +356,7 @@ final class JoyConDeviceProcessor {
         if !sawStandardReport, initRetries < 3, (now - lastInitAttemptAt) >= 0.8 {
             initRetries += 1
             lastInitAttemptAt = now
-            sendInitSubcommands()
+            sendInitSubcommands(initialAttach: false, now: now)
         }
 
         let timeout = sawStandardReport
@@ -365,7 +382,9 @@ final class JoyConDeviceProcessor {
         switch sleepPhase {
         case let .warningBuzzing(buzzEndAt, settleSeconds, rescueSeconds, allowTiltBoost):
             if now >= buzzEndAt {
-                _ = sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble))
+                if sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble)) {
+                    lastHostWriteAt = now
+                }
                 sleepPhase = .warningSettling(
                     settleEndAt: now + settleSeconds,
                     rescueSeconds: rescueSeconds,
@@ -434,13 +453,34 @@ final class JoyConDeviceProcessor {
         return slept
     }
 
-    private func sendInitSubcommands() {
-        _ = sendSubcommand(JoyConProtocol.subcmdSetReportMode, payload: [JoyConProtocol.standardInputReportID])
-        _ = sendSubcommand(JoyConProtocol.subcmdEnableVibration, payload: [0x01])
+    private func sendInitSubcommands(initialAttach: Bool, now: TimeInterval) {
+        _ = sendSubcommand(JoyConProtocol.subcmdSetReportMode, payload: [JoyConProtocol.standardInputReportID], now: now)
+        _ = sendSubcommand(JoyConProtocol.subcmdEnableVibration, payload: [0x01], now: now)
+        // Clear shipment deep-sleep flag (SPI 0x5000 -> 0xFF) once on attach, matching
+        // Nintendo Switch handshake so button-wake / Fast Connect always stays enabled.
+        if initialAttach {
+            _ = sendSubcommand(JoyConProtocol.subcmdSetLowPowerState, payload: [0x00], now: now)
+        }
+        // Assign solid Player 1 LED so pairing chase stops and third-party firmwares
+        // do not time out assuming host handshake never completed.
+        _ = sendSubcommand(JoyConProtocol.subcmdSetPlayerLights, payload: [JoyConProtocol.playerLightSolidOne], now: now)
+    }
+
+    /// Periodically send a silent zero-amplitude rumble frame (0x10 neutral)
+    /// while awake and idle to keep Bluetooth ACL traffic bidirectional and
+    /// satisfy firmware host-activity watchdogs without vibrating or interrupting 0x30.
+    private func sendKeepAliveIfDue(now: TimeInterval) {
+        guard sawStandardReport, buzzStopAt == nil else { return }
+        guard case .monitoring = sleepPhase else { return }
+        guard (now - lastHostWriteAt) >= JoyConProtocol.keepAliveIntervalSeconds else { return }
+        let packet = JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble)
+        if sendReport(packet) {
+            lastHostWriteAt = now
+        }
     }
 
     @discardableResult
-    private func sendSubcommand(_ subcommand: UInt8, payload: [UInt8]) -> Bool {
+    private func sendSubcommand(_ subcommand: UInt8, payload: [UInt8], now: TimeInterval? = nil) -> Bool {
         let report = JoyConProtocol.buildSubcommandReport(
             counter: nextCounter(),
             subcommand: subcommand,
@@ -448,6 +488,7 @@ final class JoyConDeviceProcessor {
         )
         let ok = sendReport(report)
         if ok {
+            if let now { lastHostWriteAt = now }
             log(String(format: "Joy-Con (%@) subcommand 0x%02X sent (%d bytes)", side.rawValue, subcommand, report.count))
         }
         return ok
@@ -457,7 +498,9 @@ final class JoyConDeviceProcessor {
         guard let stopAt = buzzStopAt else { return }
         guard force || now >= stopAt else { return }
         buzzStopAt = nil
-        _ = sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble))
+        if sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble)) {
+            lastHostWriteAt = now
+        }
     }
 
     private func emitBlockingBuzz(long: Bool) {
@@ -844,13 +887,17 @@ final class NativeJoyConHIDManager {
         guard let side = side(for: device),
               let slot = activeSlots[side],
               slot.device === device else { return }
-        detachSlotOnHIDThread(side: side, isSleep: false)
+        detachSlotOnHIDThread(side: side, isSleep: false, externalDisconnect: true)
     }
 
-    private func detachSlotOnHIDThread(side: JoyConProtocol.Side, isSleep: Bool) {
+    private func detachSlotOnHIDThread(side: JoyConProtocol.Side, isSleep: Bool, externalDisconnect: Bool = false) {
         guard let slot = activeSlots.removeValue(forKey: side) else { return }
         IOHIDDeviceRegisterInputReportCallback(slot.device, slot.rawBuffer, CFIndex(slot.bufferSize), nil, nil)
-        processors[side]?.handleDetached(isSleep: isSleep, now: ProcessInfo.processInfo.systemUptime)
+        processors[side]?.handleDetached(
+            isSleep: isSleep,
+            externalDisconnect: externalDisconnect,
+            now: ProcessInfo.processInfo.systemUptime
+        )
         if activeSlots.isEmpty {
             stopTickTimerOnHIDThread()
         }

@@ -17,9 +17,14 @@ enum JoyConProtocol {
 
     static let subcmdSetReportMode: UInt8 = 0x03
     static let subcmdSetHCIState: UInt8 = 0x06
+    static let subcmdSetLowPowerState: UInt8 = 0x08
+    static let subcmdSetPlayerLights: UInt8 = 0x30
     static let subcmdEnableIMU: UInt8 = 0x40
     static let subcmdEnableVibration: UInt8 = 0x48
     static let hciStateSleep: UInt8 = 0x00
+    /// Lower nibble = solid ON (bit 0 = Player LED 1), upper nibble = flashing (0).
+    static let playerLightSolidOne: UInt8 = 0x01
+    static let keepAliveIntervalSeconds: TimeInterval = 45.0
 
     static let outputReportLength = 49
     static let snapbackFrames = 2

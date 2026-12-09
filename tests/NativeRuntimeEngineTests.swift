@@ -1012,16 +1012,28 @@ enum NativeRuntimeEngineTests {
         var sentReports: [[UInt8]] = []
         var uiInputs: [(String, String)] = []
         var statuses: [ControllerStatus] = []
+        var logs: [String] = []
         let proc = JoyConDeviceProcessor(
             side: .right,
             mapper: mapper,
             sendReport: { sentReports.append($0); return true },
             onInput: { uiInputs.append(($0, $1)) },
             onStateChange: { statuses.append($0) },
-            log: { _ in }
+            log: { logs.append($0) }
         )
         proc.handleAttached(now: now)
-        try assertTrue(sentReports.count == 2, "expected 0x03 & 0x48 init subcommands")
+        try assertTrue(sentReports.count == 4, "expected 0x03, 0x48, 0x08 & 0x30 init subcommands, got \(sentReports.count)")
+        try assertTrue(sentReports[0][10] == 0x03 && sentReports[0][11] == 0x30, "expected 0x03 0x30")
+        try assertTrue(sentReports[1][10] == 0x48 && sentReports[1][11] == 0x01, "expected 0x48 0x01")
+        try assertTrue(sentReports[2][10] == 0x08 && sentReports[2][11] == 0x00, "expected 0x08 0x00 clear low-power")
+        try assertTrue(sentReports[3][10] == 0x30 && sentReports[3][11] == 0x01, "expected 0x30 0x01 player LED solid")
+
+        // Verify init retry before first 0x30 does NOT resend 0x08 (zero SPI flash wear)
+        let beforeRetry = sentReports.count
+        _ = proc.tick(now: now + 0.9)
+        let retryPackets = Array(sentReports.dropFirst(beforeRetry))
+        try assertTrue(retryPackets.count == 3 && !retryPackets.contains(where: { $0[10] == 0x08 }),
+                       "init retry should resend 0x03/0x48/0x30 without 0x08")
 
         // Press A (byte 3 bit 3)
         var pkt = [UInt8](repeating: 0, count: 49)
@@ -1030,17 +1042,26 @@ enum NativeRuntimeEngineTests {
         pkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: NativeHIDSettings(), now: now) }
         try assertTrue(statuses.last?.connected == true && statuses.last?.batteryLevel == 3, "status not updated")
 
-        // Hold past long-press (shift+enter throws), then controller disconnects mid-hold.
+        // Hold past long-press (shift+enter throws), then controller disconnects externally mid-hold.
         now += 0.5
         pkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: NativeHIDSettings(), now: now) }
-        proc.handleDetached(isSleep: false, now: now)
+        proc.handleDetached(isSleep: false, externalDisconnect: true, now: now + 12.0)
         try assertTrue(out.discreteActions.count == 1 && out.discreteActions[0].1 == "shift+enter",
                        "disconnect cleanup misfired: \(out.discreteActions)")
         try assertTrue(uiInputs.contains(where: { $0.0 == "A" && $0.1 == "up" }), "UI up observer missing")
         try assertTrue(statuses.last?.connected == false, "status did not disconnect")
+        try assertTrue(logs.contains(where: { $0.contains("disconnected by controller/OS") }),
+                       "missing external disconnect audit log")
 
-        // Trigger non-blocking buzz and verify neutral rumble sent after deadline
+        // Trigger non-blocking buzz and verify neutral rumble sent after deadline; also verify
+        // 45s silent keep-alive fires when awake & never interferes with active buzz.
+        now += 20.0
         proc.handleAttached(now: now)
+        var idlePkt = pkt
+        idlePkt[3] = 0
+        let noSleep = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 0.0,
+                                        idleSleepIMUEnabled: false, idleSleepBuzzEnabled: false)
+        idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleep, now: now) }
         let beforeBuzz = sentReports.count
         proc.triggerBuzz(long: false, now: now)
         try assertTrue(sentReports.count == beforeBuzz + 1 && sentReports.last?[0] == 0x10, "buzz start not sent")
@@ -1048,7 +1069,16 @@ enum NativeRuntimeEngineTests {
         proc.tick(now: now)
         try assertTrue(sentReports.count == beforeBuzz + 2 && Array(sentReports.last![2..<10]) == JoyConProtocol.neutralRumble,
                        "neutral rumble stop not sent after deadline")
-        print("  ok   JoyConDeviceProcessor disconnect cleanup & non-blocking rumble")
+
+        // Advance 46s with auto-sleep disabled: expect exactly one 0x10 neutral keep-alive packet
+        let beforeKA = sentReports.count
+        now += 46.0
+        idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleep, now: now) }
+        try assertTrue(sentReports.count == beforeKA + 1
+                       && sentReports.last?[0] == 0x10
+                       && Array(sentReports.last![2..<10]) == JoyConProtocol.neutralRumble,
+                       "expected 1 silent 0x10 neutral keep-alive after 45s")
+        print("  ok   JoyConDeviceProcessor Switch init, 45s keepalive, disconnect audit & non-blocking rumble")
     }
 
     static func testLogWriterRotation() throws {
