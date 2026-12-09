@@ -3,6 +3,14 @@
     <channel>
         <title>JoyHarness</title>
         <item>
+            <title>0.3.0</title>
+            <pubDate>Wed, 09 Dec 2026 15:33:44 +0000</pubDate>
+            <sparkle:version>0.3.0</sparkle:version>
+            <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://joyharness-1305183734.cos.ap-shanghai.myqcloud.com/JoyHarness-macos-v0.3.0.dmg" length="4786345" type="application/octet-stream" sparkle:edSignature="22taNtH52yUVk/yitQx+WIQ5Dt6TMtbyPJvPKrtCWG9rdVzKAoHwdVsOySVoUx8KGNFHrqud8xHM5UemwMspDg=="/>
+        </item>
+        <item>
             <title>0.2.5</title>
             <pubDate>Wed, 09 Dec 2026 03:10:41 +0000</pubDate>
             <sparkle:version>0.2.5</sparkle:version>
@@ -17,14 +25,6 @@
             <sparkle:shortVersionString>0.2.4</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <enclosure url="https://joyharness-1305183734.cos.ap-shanghai.myqcloud.com/JoyHarness-macos-v0.2.4.dmg" length="21835295" type="application/octet-stream" sparkle:edSignature="66I/lETki4CRGf7NE7fiAmh34BQfUbHKIRZE28SgGvr9GD0SFQbf3kXDtxazlnQi1KFHHmDpPU7PagxJxY7DDA=="/>
-        </item>
-        <item>
-            <title>0.2.3</title>
-            <pubDate>Fri, 25 Sep 2026 16:54:36 +0000</pubDate>
-            <sparkle:version>0.2.3</sparkle:version>
-            <sparkle:shortVersionString>0.2.3</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://joyharness-1305183734.cos.ap-shanghai.myqcloud.com/JoyHarness-macos-v0.2.3.dmg" length="21574793" type="application/octet-stream" sparkle:edSignature="J0bhgdhpD649zHHApmFmJ8r5rFM+CH/aQ9TMWSgJG48BbWdWH8ORCWWwwiLsuut3rzM1i9xIVkbNYXei7vj0Bw=="/>
         </item>
     </channel>
 </rss>
