@@ -186,33 +186,35 @@ final class RuntimeManager {
     /// processes that share this installation's data directory and nothing
     /// else -- a development runtime pointed at its own directory keeps
     /// running.
-    private func terminateRuntimesNotOwnedByUs(configPath: String) {
-        let ours = process?.processIdentifier
-        let stale = Self.matchingRuntimePIDs(configPath: configPath, excluding: ours)
+    /// Shared helper also used by the pure-Swift `NativeRuntimeEngine` on first
+    /// launch after upgrading from v0.2.x so leftover Python runtimes are stopped.
+    nonisolated static func terminateLegacyRuntimes(configPath: String, excluding ownPID: pid_t? = nil) {
+        let stale = matchingRuntimePIDs(configPath: configPath, excluding: ownPID)
         guard !stale.isEmpty else { return }
 
         for pid in stale {
             NSLog("JoyHarness: terminating a leftover runtime (pid \(pid))")
             kill(pid, SIGTERM)
         }
-        // Give them a moment to release the Joy-Cons and the IPC lock, then
-        // insist. Re-verify process identity before SIGKILL so PID reuse can
-        // never hit an unrelated process.
         let deadline = Date().addingTimeInterval(3)
         while Date() < deadline && stale.contains(where: { kill($0, 0) == 0 }) {
             Thread.sleep(forTimeInterval: 0.08)
         }
-        let stillMatching = Set(Self.matchingRuntimePIDs(configPath: configPath, excluding: ours))
+        let stillMatching = Set(matchingRuntimePIDs(configPath: configPath, excluding: ownPID))
         for pid in stale where stillMatching.contains(pid) && kill(pid, 0) == 0 {
             NSLog("JoyHarness: leftover runtime \(pid) ignored SIGTERM; killing")
             kill(pid, SIGKILL)
         }
     }
 
+    private func terminateRuntimesNotOwnedByUs(configPath: String) {
+        Self.terminateLegacyRuntimes(configPath: configPath, excluding: process?.processIdentifier)
+    }
+
     /// Match strictly processes owned by our UID whose executable basename is
     /// `JoyHarnessRuntime` and whose arguments contain `--config <configPath>`
     /// as a complete suffix or token (never matching grep/editors/other dirs).
-    private static func matchingRuntimePIDs(configPath: String, excluding ownPID: pid_t?) -> [pid_t] {
+    nonisolated private static func matchingRuntimePIDs(configPath: String, excluding ownPID: pid_t?) -> [pid_t] {
         let listing = Process()
         listing.executableURL = URL(fileURLWithPath: "/bin/ps")
         listing.arguments = ["-u", "\(getuid())", "-o", "pid=,command="]

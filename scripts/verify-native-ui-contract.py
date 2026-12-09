@@ -720,6 +720,25 @@ check("on run argv" in window_switcher_src,
       "window_switcher AppleScript fallback no longer parameterizes arguments via on run argv",
       "interpolating window titles or app names into AppleScript allows command injection")
 
+# Plan B (v0.3.0): ensure Swift JoyConProtocol button bit tables match Python's
+# authoritative 0x30 mapping tables bit-for-bit.
+swift_proto = read("macos", "JoyHarnessNative", "JoyConProtocol.swift")
+from src import side_button_reader as _sbr  # noqa: E402
+for side_label, array_name, py_table in (
+    ("right", "rightButtons", _sbr._RIGHT_BUTTON_BITS),
+    ("left", "leftButtons", _sbr._LEFT_BUTTON_BITS),
+):
+    block = re.search(rf"static let {array_name}: \[ButtonSpec\] = \[(.*?)\]", swift_proto, re.S)
+    check(block is not None, f"JoyConProtocol.swift missing {array_name}")
+    if block:
+        found = {
+            m.group(1): (int(m.group(2)), 1 << int(m.group(3)))
+            for m in re.finditer(r'name:\s*"([^"]+)",\s*byteIndex:\s*(\d+),\s*mask:\s*1\s*<<\s*(\d+)', block.group(1))
+        }
+        check(found == py_table,
+              f"JoyConProtocol.{array_name} drifted from Python {side_label} button bit table",
+              f"swift={found} python={py_table}")
+
 # --------------------------------------------------------------------------
 if FAILURES:
     print(f"Native UI contract verification FAILED ({len(FAILURES)} of {CHECKS} checks):")

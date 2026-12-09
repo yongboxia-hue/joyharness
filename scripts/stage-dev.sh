@@ -95,6 +95,7 @@ run "Property invariants"    env PYTHONPATH=. "$PYTHON" tests/test_property_inva
 run "Native input client"    env PYTHONPATH=. "$PYTHON" tests/test_native_input_client.py
 run "Native ConfigStore"     bash scripts/test-native-config-store.sh
 run "Native input gateway"   bash scripts/test-native-input-gateway.sh
+run "Native Swift runtime"   bash scripts/test-native-runtime-engine.sh
 run "Menu-bar icon"          bash scripts/test-menubar-icon.sh
 run "Diagnostics export"     bash scripts/test-diagnostics-exporter.sh
 run "Bundle layout"          bash scripts/test-bundle-layout.sh

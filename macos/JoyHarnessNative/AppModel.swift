@@ -223,6 +223,7 @@ final class AppState: ObservableObject {
     private var refreshTimer: Timer?
     private let runtimeClient: RuntimeClient
     private let configStore: ConfigStore
+    private var nativeEngine: NativeRuntimeEngine?
     private var latestInputSequence = 0
     private var onboardingPressTimes: [String: TimeInterval] = [:]
     /// What the runtime was last told to let through; nil when no hold is on.
@@ -340,7 +341,45 @@ final class AppState: ObservableObject {
     /// twice a second for as long as it lasts.
     private var hasReportedUnreadableStatus = false
 
+    /// Attach the pure-Swift in-process runtime engine (`v0.3.0`). Once attached,
+    /// status & input events arrive directly in-process with zero disk polling.
+    func attachNativeEngine(_ engine: NativeRuntimeEngine) {
+        nativeEngine = engine
+        onboardingFastTimer?.invalidate()
+        onboardingFastTimer = nil
+        engine.setSnapshotHandler { [weak self] snapshot in
+            Task { @MainActor in
+                self?.applyNativeSnapshot(snapshot)
+            }
+        }
+        Task {
+            await configStore.setReloadHandler { [weak engine] in
+                try engine?.reloadConfig()
+            }
+        }
+        applyNativeSnapshot(engine.currentSnapshot())
+    }
+
+    private func applyNativeSnapshot(_ snapshot: NativeRuntimeSnapshot) {
+        if hasReportedUnreadableStatus { hasReportedUnreadableStatus = false }
+        if serviceRunning != snapshot.running {
+            serviceRunning = snapshot.running
+            if snapshot.running { onboardingHoldSent = false; syncOnboardingOutputHold() }
+        }
+        if paused != snapshot.paused { paused = snapshot.paused }
+        if connectionMode != snapshot.connectionMode { connectionMode = snapshot.connectionMode }
+        if leftController != snapshot.left { leftController = snapshot.left }
+        if rightController != snapshot.right { rightController = snapshot.right }
+        followConnectedControllerIfUnchosen()
+        buzzNewlyConnectedControllers()
+        processOnboardingInputEvents(snapshot.inputEvents)
+    }
+
     func refreshStatus() {
+        if let nativeEngine {
+            applyNativeSnapshot(nativeEngine.currentSnapshot())
+            return
+        }
         let statusURL = ipcURL.appendingPathComponent("status.json")
         let values = try? statusURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
         let writtenAt = values?.contentModificationDate
@@ -546,6 +585,12 @@ final class AppState: ObservableObject {
         guard wanted != onboardingHeldButtons || (wanted != nil && !onboardingHoldSent) else { return }
         let wasHeld = onboardingHeldButtons != nil || onboardingHoldSent
         guard wanted != nil || wasHeld else { return }
+        if let nativeEngine {
+            _ = nativeEngine.holdOutput(wanted != nil, allowing: wanted)
+            onboardingHeldButtons = wanted
+            onboardingHoldSent = wanted != nil
+            return
+        }
         // Only record confirmed state once the runtime actually accepts hold_output,
         // so a transient timeout never leaves onboarding hold stuck on exit.
         enqueueRuntimeCommand { [weak self] client in
@@ -598,7 +643,7 @@ final class AppState: ObservableObject {
         // once-a-second poll that arrives late enough to read as "did it
         // register?"; the runtime publishes a press the moment it happens,
         // so reading faster here is all it takes.
-        let fast = step.map { $0 >= Self.onboardingFirstKeyStep && $0 < onboardingFinishStep } ?? false
+        let fast = nativeEngine == nil && (step.map { $0 >= Self.onboardingFirstKeyStep && $0 < onboardingFinishStep } ?? false)
         if fast, onboardingFastTimer == nil {
             onboardingFastTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refreshStatus() }
@@ -622,12 +667,24 @@ final class AppState: ObservableObject {
         // A side that drops and comes back buzzes again.
         onboardingBuzzedSides = connected
         guard !fresh.isEmpty else { return }
+        if let nativeEngine {
+            nativeEngine.buzz(long: true)
+            return
+        }
         enqueueRuntimeCommand { client in try await client.buzz(long: true) }
     }
 
     func togglePaused() {
         guard serviceRunning, !isChangingPauseState else { return }
         let requestedState = !paused
+        if let nativeEngine {
+            do {
+                paused = try nativeEngine.setPaused(requestedState)
+            } catch {
+                lastError = String(localized: "没能切换：\(error.localizedDescription)")
+            }
+            return
+        }
         isChangingPauseState = true
         Task {
             do {

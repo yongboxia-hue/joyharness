@@ -2,6 +2,15 @@
 
 本文件记录对使用者可见的变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.0] — 待真人硬件验收（未发布）
+
+### 架构跃迁（方案 B：纯 Swift 原生 `IOKit` 单进程运行时）
+
+- **彻底移除 24 MiB PyInstaller Python 子进程与 Unix socket IPC。** 新增 `JoyConProtocol.swift`、`NativeKeyOutput.swift`、`NativeKeyMapper.swift`、`NativeJoyConHIDManager.swift` 与 `NativeRuntimeEngine.swift`，直接在同一进程内通过 `IOKit.hid` `IOHIDManager` 回调驱动状态机并调用 `CoreGraphics` 合成按键
+- **从根源消灭整类跨进程故障。** 不再有 `input.sock` `SIGPIPE`、不再有孤儿 Runtime、不再有 `hidapi` C 层多线程堆损坏、不再有 `command.json` 轮询超时、不再有 Intel Hardened Runtime `ctypes` W^X 权限问题；首次从 `v0.2.x` 升级启动时仍自动清理旧版残留 Python 进程
+- **实测性能提升 200×+。** `press+release` 均值 `66.2µs → 0.322µs`（~205× 提速，310 万 pairs/s），端到端 `0x30` 报文 → `CGEvent` `0.675µs`（零堆分配），未连手柄空载 CPU 唤醒降至 **0 次/秒**，配置热重载 `< 0.5ms`；单二进制交叉编译即产出 Universal（`arm64 + x86_64`）包体
+- **完整保留全部既有功能与 `user.json` 兼容。** 左右手柄镜像映射、`passthrough`（直读 `CFPreferences` 系统连发速率）、`short_long` / `double_tap` / `multi_trigger`、`app_switch_mode`、原生 `CGWindowList` + AX 窗口循环、`focus_input`、截图防误贴、自定义脚本（`ScriptRunner` 独立进程组）、多轮体感防误睡、非阻塞长短震、休眠后按任意键即刻秒醒、8 MiB 在线日志轮转与毫秒时间戳
+
 ## [0.2.5] — 2026-12-09
 
 ### 修复

@@ -7,6 +7,12 @@ import SwiftUI
 enum JoyHarnessMain {
     @MainActor
     static func main() {
+        // Fast CLI flags for headless startup & version checks (no AppKit spin-up).
+        if CommandLine.arguments.contains("--version") {
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.0-rc1"
+            print("JoyHarness \(ver) (native-swift-iokit)")
+            Darwin.exit(0)
+        }
         // Never let a peer closing a Unix socket or pipe mid-write terminate
         // the app silently with signal 13 (SIGPIPE). Individual sockets also
         // set SO_NOSIGPIPE in InputGateway.
@@ -26,6 +32,7 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     private var mainWindow: NSWindow?
     private var inputGateway: InputGateway?
     private var runtimeManager: RuntimeManager?
+    private var nativeEngine: NativeRuntimeEngine?
     private var gatewayAuthToken: String?
     private var activityToken: NSObjectProtocol?
     // Created once and kept for the app's lifetime: Sparkle's scheduled check
@@ -46,8 +53,12 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         configureMainWindow()
         AppState.shared.applyAppearance()
         statusBarController = StatusBarController(state: .shared)
-        configureInputGateway()
-        configureRuntimeManager()
+        if Self.shouldUseInProcessNativeEngine() {
+            configureNativeEngine()
+        } else {
+            configureInputGateway()
+            configureRuntimeManager()
+        }
         AppState.shared.refreshStatus()
         AppState.shared.refreshPermissions()
         DispatchQueue.main.async {
@@ -75,6 +86,7 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        nativeEngine?.stop()
         runtimeManager?.stop()
         inputGateway?.stop()
         if let token = activityToken {
@@ -88,15 +100,55 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     static func startRuntime() {
+        if let engine = current?.nativeEngine {
+            do {
+                try engine.start()
+                AppState.shared.reloadMappingConfiguration()
+            } catch {
+                AppState.shared.lastError = String(localized: "JoyHarness 没能启动：\(error.localizedDescription)")
+            }
+            return
+        }
         current?.runtimeManager?.startIfNeeded()
     }
 
     static func restartRuntime() {
+        if let engine = current?.nativeEngine {
+            do {
+                try engine.restart()
+                AppState.shared.reloadMappingConfiguration()
+            } catch {
+                AppState.shared.lastError = String(localized: "JoyHarness 没能启动：\(error.localizedDescription)")
+            }
+            return
+        }
         current?.runtimeManager?.restart()
     }
 
     static func releaseAllStuckKeys() {
+        current?.nativeEngine?.releaseAllKeys()
         current?.inputGateway?.releaseAllHeldKeysAsync()
+    }
+
+    private static func shouldUseInProcessNativeEngine() -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        if env["JOYHARNESS_USE_PYTHON_RUNTIME"] == "1" { return false }
+        if env["JOYHARNESS_ENABLE_NATIVE_ENGINE"] == "1" { return true }
+        let mode = Bundle.main.object(forInfoDictionaryKey: "JoyHarnessRuntimeMode") as? String
+        return AppState.shared.buildFlavor == "production" && mode == "native"
+    }
+
+    private func configureNativeEngine() {
+        let state = AppState.shared
+        let engine = NativeRuntimeEngine(runtimeURL: state.runtimeURL, ipcURL: state.ipcURL)
+        nativeEngine = engine
+        state.attachNativeEngine(engine)
+        do {
+            try engine.start()
+            state.reloadMappingConfiguration()
+        } catch {
+            state.lastError = String(localized: "JoyHarness 没能启动：\(error.localizedDescription)")
+        }
     }
 
     private func configureMainWindow() {

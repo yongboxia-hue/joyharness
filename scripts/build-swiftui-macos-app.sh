@@ -8,11 +8,20 @@ cd "$ROOT_DIR"
 
 BUILD_FLAVOR="${JOYHARNESS_BUILD_FLAVOR:-preview}"
 BUILD_CONFIGURATION="${JOYHARNESS_BUILD_CONFIGURATION:-debug}"
+# Plan B (v0.3.0): pure single-process Swift IOKit HID runtime by default
+# (eliminates the 24MB PyInstaller Python subprocess and Unix socket IPC).
+# Set JOYHARNESS_NATIVE_RUNTIME=0 to fall back to bundling Python runtime.
+NATIVE_RUNTIME="${JOYHARNESS_NATIVE_RUNTIME:-1}"
+if [ "$NATIVE_RUNTIME" = "1" ]; then
+  RUNTIME_MODE="native"
+else
+  RUNTIME_MODE="python"
+fi
 # The version the app reports. Keep it equal to the newest heading in
 # CHANGELOG.md -- verify-native-ui-contract.py asserts that. Building exactly
 # the way a hand-maintained doc once stamped 0.2.0 onto a 0.1.0 tree, so the
 # 关于 page and the changelog disagreed about what the user was running.
-VERSION="${JOYHARNESS_VERSION:-0.2.5}"
+VERSION="${JOYHARNESS_VERSION:-0.3.0}"
 
 if [ "$BUILD_FLAVOR" = "production" ]; then
   APP_NAME="JoyHarness"
@@ -146,6 +155,7 @@ for arch in $JOYHARNESS_ARCHS; do
     -framework AppKit \
     -framework ApplicationServices \
     -framework CoreGraphics \
+    -framework IOKit \
     -framework ServiceManagement \
     -o "$SLICE_DIR/$arch"
   SLICES+=("$SLICE_DIR/$arch")
@@ -211,7 +221,7 @@ with open(sys.argv[2], "w", encoding="utf-8") as table:
 PY
 plutil -lint "$RESOURCE_DIR/zh-Hans.lproj/Localizable.strings" >/dev/null
 
-if [ "$BUILD_FLAVOR" = "production" ]; then
+if [ "$BUILD_FLAVOR" = "production" ] && [ "$NATIVE_RUNTIME" != "1" ]; then
   BUNDLED_RUNTIME="${JOYHARNESS_RUNTIME_BUNDLE:-$ROOT_DIR/build/python-runtime/dist/JoyHarnessRuntime}"
   RUNTIME_BINARY="$BUNDLED_RUNTIME/JoyHarnessRuntime"
   # Rebuild whenever any runtime source is newer than the bundled binary.
@@ -320,6 +330,8 @@ cat > "$APP_PATH/Contents/Info.plist" <<PLIST
   <string>$VERSION</string>
   <key>JoyHarnessBuildFlavor</key>
   <string>$BUILD_FLAVOR</string>
+  <key>JoyHarnessRuntimeMode</key>
+  <string>$RUNTIME_MODE</string>
   <key>JoyHarnessRuntimePath</key>
   <string>$RUNTIME_DIR</string>
   <!-- Sparkle. This address is compiled into every copy we ship and cannot

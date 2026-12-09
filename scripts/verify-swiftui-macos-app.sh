@@ -75,18 +75,27 @@ if ! otool -L "$EXECUTABLE" | grep -q '/SwiftUI.framework/'; then
 fi
 
 build_flavor="$(plutil -extract JoyHarnessBuildFlavor raw -o - "$PLIST")"
-if [ "$build_flavor" = "production" ]; then
-  if ! joyharness_assert_runtime_coverage "$APP_PATH"; then
+runtime_mode="$(plutil -extract JoyHarnessRuntimeMode raw -o - "$PLIST" 2>/dev/null || echo python)"
+if [ "$runtime_mode" = "native" ]; then
+  if ! otool -L "$EXECUTABLE" | grep -q '/IOKit.framework/'; then
+    echo "IOKit framework is not linked for native runtime mode." >&2
     exit 1
   fi
-  for runtime_arch in $(joyharness_bundled_runtime_archs "$APP_PATH"); do
-    runtime_executable="$(joyharness_runtime_executable "$APP_PATH" "$runtime_arch")"
-    actual="$(lipo -archs "$runtime_executable" | tr -d ' ')"
-    if [ "$actual" != "$runtime_arch" ]; then
-      echo "Runtime under $runtime_arch/ is actually $actual." >&2
+fi
+if [ "$build_flavor" = "production" ]; then
+  if [ "$runtime_mode" != "native" ]; then
+    if ! joyharness_assert_runtime_coverage "$APP_PATH"; then
       exit 1
     fi
-  done
+    for runtime_arch in $(joyharness_bundled_runtime_archs "$APP_PATH"); do
+      runtime_executable="$(joyharness_runtime_executable "$APP_PATH" "$runtime_arch")"
+      actual="$(lipo -archs "$runtime_executable" | tr -d ' ')"
+      if [ "$actual" != "$runtime_arch" ]; then
+        echo "Runtime under $runtime_arch/ is actually $actual." >&2
+        exit 1
+      fi
+    done
+  fi
   if [ "$(plutil -extract JoyHarnessRuntimePath raw -o - "$PLIST")" != "~/Library/Application Support/JoyHarness" ]; then
     echo "Production App uses the wrong runtime data path." >&2
     exit 1

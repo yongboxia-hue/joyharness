@@ -23,12 +23,22 @@ enum ConfigStoreError: LocalizedError {
 actor ConfigStore {
     private let configURL: URL
     private let runtimeClient: RuntimeClient
+    private var reloadHandler: (@Sendable () async throws -> Void)?
     private var saveInFlight = false
     private var saveWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(configURL: URL, runtimeClient: RuntimeClient) {
+    init(
+        configURL: URL,
+        runtimeClient: RuntimeClient,
+        reloadHandler: (@Sendable () async throws -> Void)? = nil
+    ) {
         self.configURL = configURL
         self.runtimeClient = runtimeClient
+        self.reloadHandler = reloadHandler
+    }
+
+    func setReloadHandler(_ handler: (@Sendable () async throws -> Void)?) {
+        reloadHandler = handler
     }
 
     private func acquireSaveSlot() async {
@@ -69,24 +79,22 @@ actor ConfigStore {
         try createBackup(from: oldData)
         try newData.write(to: configURL, options: .atomic)
         do {
-            try await runtimeClient.reloadConfig()
+            if let reloadHandler {
+                try await reloadHandler()
+            } else {
+                try await runtimeClient.reloadConfig()
+            }
         } catch {
-            // Putting the file back is what "rollback" means, and it is the
-            // only part that can actually lose the user's settings. Telling the
-            // runtime about it afterwards is best effort: when the runtime is
-            // the thing that stopped answering, it is also not running the
-            // config we just withdrew, so there is nothing left to undo.
-            //
-            // Treating that second notify as part of the rollback is why a save
-            // attempted while the service was down reported "自动恢复失败" on
-            // top of a rollback that had in fact succeeded -- and said it twice,
-            // because both halves carried the same timeout.
             do {
                 try oldData.write(to: configURL, options: .atomic)
             } catch let rollbackError {
                 throw ConfigStoreError.rollbackFailed(saveError: error, rollbackError: rollbackError)
             }
-            try? await runtimeClient.reloadConfig()
+            if let reloadHandler {
+                try? await reloadHandler()
+            } else {
+                try? await runtimeClient.reloadConfig()
+            }
             throw error
         }
     }
