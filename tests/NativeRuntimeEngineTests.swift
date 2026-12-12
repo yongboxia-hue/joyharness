@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -150,6 +151,8 @@ enum NativeRuntimeEngineTests {
         try testPartialFailureRollback(shippedConfig)
         try testInProcessRefcountingAndComboFlags()
         try testDeviceProcessorDisconnectNeverMisfiresAndSleepsCleanly(shippedConfig)
+        try testCallbackBridgeSafetyAndLateReports(shippedConfig)
+        try testInputFocusCandidateSelection()
         try testLogWriterRotation()
         try runPerformanceBenchmark(shippedConfig)
 
@@ -1022,20 +1025,43 @@ enum NativeRuntimeEngineTests {
             log: { logs.append($0) }
         )
         proc.handleAttached(now: now)
-        try assertTrue(sentReports.count == 4, "expected 0x03, 0x48, 0x08 & 0x30 init subcommands, got \(sentReports.count)")
+        try assertTrue(sentReports.count == 5, "expected 0x03, 0x48, 0x08, 0x02 & 0x30 init subcommands, got \(sentReports.count)")
         try assertTrue(sentReports[0][10] == 0x03 && sentReports[0][11] == 0x30, "expected 0x03 0x30")
         try assertTrue(sentReports[1][10] == 0x48 && sentReports[1][11] == 0x01, "expected 0x48 0x01")
         try assertTrue(sentReports[2][10] == 0x08 && sentReports[2][11] == 0x00, "expected 0x08 0x00 clear low-power")
-        try assertTrue(sentReports[3][10] == 0x30 && sentReports[3][11] == 0x01, "expected 0x30 0x01 player LED solid")
+        try assertTrue(sentReports[3][10] == 0x02, "expected 0x02 request device info")
+        try assertTrue(sentReports[4][10] == 0x30 && sentReports[4][11] == 0x01, "expected 0x30 0x01 player LED solid")
 
-        // Verify init retry before first 0x30 does NOT resend 0x08 (zero SPI flash wear)
+        // Verify init retry before first 0x30 does NOT resend 0x08 or 0x02 (zero SPI flash wear)
         let beforeRetry = sentReports.count
         _ = proc.tick(now: now + 0.9)
         let retryPackets = Array(sentReports.dropFirst(beforeRetry))
-        try assertTrue(retryPackets.count == 3 && !retryPackets.contains(where: { $0[10] == 0x08 }),
-                       "init retry should resend 0x03/0x48/0x30 without 0x08")
+        try assertTrue(retryPackets.count == 3
+                       && !retryPackets.contains(where: { $0[10] == 0x08 || $0[10] == 0x02 }),
+                       "init retry should resend 0x03/0x48/0x30 without 0x08/0x02")
 
-        // Press A (byte 3 bit 3)
+        // Feed an 0x21 Device Info reply (subcmd 0x02) carrying button A down & battery level 3:
+        // must parse firmware fingerprint ONCE AND still dispatch button press cleanly!
+        var reply02 = [UInt8](repeating: 0, count: 49)
+        reply02[0] = 0x21; reply02[2] = 0x60; reply02[3] = 1 << 3 // A pressed, battery 3
+        reply02[9] = 0x00; reply02[10] = 0x08; reply02[11] = 0x80
+        reply02[13] = 0x82; reply02[14] = 0x02 // ACK for subcmd 0x02
+        reply02[15] = 4; reply02[16] = 33; reply02[17] = 0x02 // fw 4.33, Joy-Con(R)
+        reply02[19] = 0x98; reply02[20] = 0xB6; reply02[21] = 0xE9
+        reply02[22] = 0xAA; reply02[23] = 0xBB; reply02[24] = 0xCC
+        reply02[26] = 0x01
+        let parsedInfo = JoyConProtocol.parseDeviceInfoReply(from: reply02)
+        try assertTrue(parsedInfo?.firmwareVersion == "4.33"
+                       && parsedInfo?.controllerTypeLabel == "Joy-Con(R)"
+                       && parsedInfo?.macSuffix == "AA:BB:CC",
+                       "device info reply parse mismatch: \(String(describing: parsedInfo))")
+        reply02.withUnsafeBufferPointer { _ = proc.processReport($0, settings: NativeHIDSettings(), now: now) }
+        try assertTrue(logs.contains(where: { $0.contains("device info: fw=4.33 type=Joy-Con(R) mac=..:AA:BB:CC") }),
+                       "missing device info diagnostic log")
+        try assertTrue(uiInputs.contains(where: { $0.0 == "A" && $0.1 == "down" }),
+                       "0x21 reply failed to dispatch button A down")
+
+        // Standard 0x30 packet continues holding A
         var pkt = [UInt8](repeating: 0, count: 49)
         pkt[0] = 0x30; pkt[2] = 0x60; pkt[3] = 1 << 3
         pkt[9] = 0x00; pkt[10] = 0x08; pkt[11] = 0x80
@@ -1050,11 +1076,11 @@ enum NativeRuntimeEngineTests {
                        "disconnect cleanup misfired: \(out.discreteActions)")
         try assertTrue(uiInputs.contains(where: { $0.0 == "A" && $0.1 == "up" }), "UI up observer missing")
         try assertTrue(statuses.last?.connected == false, "status did not disconnect")
-        try assertTrue(logs.contains(where: { $0.contains("disconnected by controller/OS") }),
-                       "missing external disconnect audit log")
+        try assertTrue(logs.contains(where: { $0.contains("disconnected by controller/OS") && $0.contains("since last host write") }),
+                       "missing external disconnect audit log with host-write timestamp")
 
         // Trigger non-blocking buzz and verify neutral rumble sent after deadline; also verify
-        // 45s silent keep-alive fires when awake & never interferes with active buzz.
+        // 45s keep-alive sends real 0x01 subcommands alternating 0x30 (LED) & 0x02 (DeviceInfo).
         now += 20.0
         proc.handleAttached(now: now)
         var idlePkt = pkt
@@ -1070,15 +1096,166 @@ enum NativeRuntimeEngineTests {
         try assertTrue(sentReports.count == beforeBuzz + 2 && Array(sentReports.last![2..<10]) == JoyConProtocol.neutralRumble,
                        "neutral rumble stop not sent after deadline")
 
-        // Advance 46s with auto-sleep disabled: expect exactly one 0x10 neutral keep-alive packet
-        let beforeKA = sentReports.count
+        // Advance 46s with auto-sleep disabled: expect 1st keep-alive = 0x01 subcmd 0x30 0x01
+        let beforeKA1 = sentReports.count
         now += 46.0
         idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleep, now: now) }
-        try assertTrue(sentReports.count == beforeKA + 1
-                       && sentReports.last?[0] == 0x10
-                       && Array(sentReports.last![2..<10]) == JoyConProtocol.neutralRumble,
-                       "expected 1 silent 0x10 neutral keep-alive after 45s")
-        print("  ok   JoyConDeviceProcessor Switch init, 45s keepalive, disconnect audit & non-blocking rumble")
+        try assertTrue(sentReports.count == beforeKA1 + 1
+                       && sentReports.last?[0] == 0x01
+                       && sentReports.last?[10] == JoyConProtocol.subcmdSetPlayerLights
+                       && sentReports.last?[11] == JoyConProtocol.playerLightSolidOne,
+                       "expected 1st 45s keep-alive to send subcmd 0x30 0x01")
+
+        // Advance another 46s: expect 2nd keep-alive = 0x01 subcmd 0x02 (Request Device Info)
+        let beforeKA2 = sentReports.count
+        now += 46.0
+        idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleep, now: now) }
+        try assertTrue(sentReports.count == beforeKA2 + 1
+                       && sentReports.last?[0] == 0x01
+                       && sentReports.last?[10] == JoyConProtocol.subcmdRequestDeviceInfo,
+                       "expected 2nd 45s keep-alive to send subcmd 0x02")
+        print("  ok   JoyConDeviceProcessor Switch init, 0x21 reply, 45s 0x01 keepalive & disconnect audit")
+    }
+
+    static func testCallbackBridgeSafetyAndLateReports(_ config: [String: Any]) throws {
+        // JH-01 regression: permanent per-side HIDInputCallbackBridge keeps exact
+        // matching opaqueContext pointer & valid rawBuffer across detach/reattach,
+        // and safely drops late in-flight reports delivered after sleep/detach.
+        let bridge = HIDInputCallbackBridge(side: .right)
+        let regContext = bridge.opaqueContext
+        var receivedCount = 0
+        let gen1 = bridge.activate { _, _, _ in receivedCount += 1 }
+        var sampleReport = [UInt8](repeating: 0, count: 49)
+        sampleReport[0] = 0x30
+
+        sampleReport.withUnsafeMutableBufferPointer { buf in
+            bridge.deliver(reportID: 0x30, ptr: buf.baseAddress!, length: buf.count)
+        }
+        try assertTrue(receivedCount == 1, "active bridge did not deliver report")
+
+        // Simulate sleep detach: verify exact same non-nil context pointer is used
+        // for unregistration, then deliver a late in-flight 0x30 packet.
+        let unregContext = bridge.opaqueContext
+        try assertTrue(regContext == unregContext, "unregister context pointer drifted from register pointer")
+        bridge.deactivate(expectedGeneration: gen1)
+        try assertTrue(bridge.activeGeneration == nil, "bridge remained active after deactivate")
+
+        sampleReport.withUnsafeMutableBufferPointer { buf in
+            // Late report arrives 99ms after sleep: must be ignored safely, never crash.
+            bridge.deliver(reportID: 0x30, ptr: buf.baseAddress!, length: buf.count)
+        }
+        try assertTrue(receivedCount == 1, "late report after sleep/detach invoked stale handler")
+
+        // Simulate manual wake reattach (gen2), then stale gen1 cleanup must NOT deactivate gen2.
+        var gen2Count = 0
+        let gen2 = bridge.activate { _, _, _ in gen2Count += 1 }
+        try assertTrue(gen2 != gen1, "generation did not advance on reattach")
+        bridge.deactivate(expectedGeneration: gen1) // stale cleanup
+        sampleReport.withUnsafeMutableBufferPointer { buf in
+            bridge.deliver(reportID: 0x30, ptr: buf.baseAddress!, length: buf.count)
+        }
+        try assertTrue(gen2Count == 1, "stale gen1 deactivate killed newly woken gen2 session")
+        bridge.deactivate(expectedGeneration: gen2)
+
+        // Verify NativeJoyConHIDManager start -> synchronous stop lifecycle completes cleanly.
+        let cg = NoopCGEventEmitter()
+        let out = InProcessKeyOutput(emitter: cg, synchronous: true)
+        let leftMapper = NativeKeyMapper(side: .left, config: config, output: out, keyRepeatProvider: { (0.375, 0.09) })
+        let rightMapper = NativeKeyMapper(side: .right, config: config, output: out, keyRepeatProvider: { (0.375, 0.09) })
+        let mgr = NativeJoyConHIDManager(
+            leftMapper: leftMapper,
+            rightMapper: rightMapper,
+            settings: NativeHIDSettings(),
+            onInput: { _, _ in },
+            onStatusChange: { _, _ in },
+            log: { _ in }
+        )
+        mgr.start()
+        mgr.stop()
+        print("  ok   JH-01 IOKit callback bridge context parity, late-report safety & sync stop")
+    }
+
+    static func testInputFocusCandidateSelection() throws {
+        let win = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let topHeaderSearch = InputFocus.CandidateDescriptor(
+            role: kAXTextFieldRole as String,
+            subrole: nil,
+            hintText: "",
+            frame: CGRect(x: 20, y: 154, width: 246, height: 31)
+        )
+        let explicitSearch = InputFocus.CandidateDescriptor(
+            role: kAXTextFieldRole as String,
+            subrole: kAXSearchFieldSubrole as String,
+            hintText: "Search",
+            frame: CGRect(x: 20, y: 600, width: 400, height: 40)
+        )
+        let chatComposer = InputFocus.CandidateDescriptor(
+            role: kAXTextAreaRole as String,
+            subrole: nil,
+            hintText: "Ask anything",
+            frame: CGRect(x: 820, y: 760, width: 560, height: 92)
+        )
+
+        // 1. Antigravity/Electron with both top narrow box and bottom composer -> picks bottom composer
+        let idx1 = InputFocus.selectBestCandidateIndex(
+            from: [topHeaderSearch, explicitSearch, chatComposer],
+            windowFrame: win,
+            isWebLikeApp: true
+        )
+        try assertTrue(idx1 == 2, "failed to pick bottom chat composer over top narrow field: \(String(describing: idx1))")
+
+        // 2. Antigravity/Electron when ONLY top 246x31@154 field exists -> returns nil (refuses search misfire!)
+        let idx2 = InputFocus.selectBestCandidateIndex(
+            from: [topHeaderSearch, explicitSearch],
+            windowFrame: win,
+            isWebLikeApp: true
+        )
+        try assertTrue(idx2 == nil, "web/Electron window misfired onto top-bar 246x31 field: \(String(describing: idx2))")
+
+        // 3. Explicit search-keyword single-line field rejected even in native app
+        let keywordSearch = InputFocus.CandidateDescriptor(
+            role: kAXTextFieldRole as String,
+            subrole: nil,
+            hintText: "搜索文件",
+            frame: CGRect(x: 20, y: 500, width: 360, height: 32)
+        )
+        let idx3 = InputFocus.selectBestCandidateIndex(
+            from: [keywordSearch],
+            windowFrame: win,
+            isWebLikeApp: false
+        )
+        try assertTrue(idx3 == nil, "Chinese search field was not filtered out")
+
+        // 4. Native small dialog single-line TextField still works normally
+        let smallDialogWin = CGRect(x: 200, y: 200, width: 420, height: 220)
+        let dialogField = InputFocus.CandidateDescriptor(
+            role: kAXTextFieldRole as String,
+            subrole: nil,
+            hintText: "Name",
+            frame: CGRect(x: 230, y: 260, width: 240, height: 28)
+        )
+        let idx4 = InputFocus.selectBestCandidateIndex(
+            from: [dialogField],
+            windowFrame: smallDialogWin,
+            isWebLikeApp: false
+        )
+        try assertTrue(idx4 == 0, "native small dialog text field was wrongly rejected")
+
+        // 5. JoyHarness onboarding multi-line practice input (AXTextArea) selected cleanly
+        let onboardingWin = CGRect(x: 100, y: 100, width: 720, height: 560)
+        let practiceBox = InputFocus.CandidateDescriptor(
+            role: kAXTextAreaRole as String,
+            subrole: nil,
+            hintText: "",
+            frame: CGRect(x: 140, y: 420, width: 640, height: 84)
+        )
+        let idx5 = InputFocus.selectBestCandidateIndex(
+            from: [practiceBox],
+            windowFrame: onboardingWin,
+            isWebLikeApp: false
+        )
+        try assertTrue(idx5 == 0, "onboarding practice text area was wrongly rejected")
+        print("  ok   JH-02 InputFocus Electron/Antigravity candidate ranking & search-box guard")
     }
 
     static func testLogWriterRotation() throws {

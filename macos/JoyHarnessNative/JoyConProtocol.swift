@@ -12,9 +12,11 @@ enum JoyConProtocol {
     static let productIDRight: Int = 0x2007
 
     static let standardInputReportID: UInt8 = 0x30
+    static let subcmdReplyInputReportID: UInt8 = 0x21
     static let outputSubcommandReportID: UInt8 = 0x01
     static let outputRumbleOnlyReportID: UInt8 = 0x10
 
+    static let subcmdRequestDeviceInfo: UInt8 = 0x02
     static let subcmdSetReportMode: UInt8 = 0x03
     static let subcmdSetHCIState: UInt8 = 0x06
     static let subcmdSetLowPowerState: UInt8 = 0x08
@@ -274,6 +276,75 @@ enum JoyConProtocol {
             _ = forEachIMUSample(in: buf) { result.append($0) }
         }
         return result
+    }
+
+    /// Hardware fingerprint returned by subcommand 0x02 (Request Device Info)
+    /// inside an 0x21 input report (bytes 15..26).
+    struct DeviceInfo: Equatable, Sendable {
+        let firmwareMajor: UInt8
+        let firmwareMinor: UInt8
+        let controllerType: UInt8
+        let macBytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)
+        let spiColors: UInt8
+
+        static func == (lhs: DeviceInfo, rhs: DeviceInfo) -> Bool {
+            lhs.firmwareMajor == rhs.firmwareMajor
+                && lhs.firmwareMinor == rhs.firmwareMinor
+                && lhs.controllerType == rhs.controllerType
+                && lhs.macBytes.0 == rhs.macBytes.0
+                && lhs.macBytes.1 == rhs.macBytes.1
+                && lhs.macBytes.2 == rhs.macBytes.2
+                && lhs.macBytes.3 == rhs.macBytes.3
+                && lhs.macBytes.4 == rhs.macBytes.4
+                && lhs.macBytes.5 == rhs.macBytes.5
+                && lhs.spiColors == rhs.spiColors
+        }
+
+        var firmwareVersion: String {
+            String(format: "%u.%02u", firmwareMajor, firmwareMinor)
+        }
+
+        var controllerTypeLabel: String {
+            switch controllerType {
+            case 0x01: return "Joy-Con(L)"
+            case 0x02: return "Joy-Con(R)"
+            case 0x03: return "ProController"
+            default: return String(format: "0x%02X", controllerType)
+            }
+        }
+
+        var macSuffix: String {
+            String(format: "%02X:%02X:%02X", macBytes.3, macBytes.4, macBytes.5)
+        }
+
+        var logDescription: String {
+            String(
+                format: "fw=%@ type=%@ mac=..:%@ spi_colors=0x%02X",
+                firmwareVersion, controllerTypeLabel, macSuffix, spiColors
+            )
+        }
+    }
+
+    /// Zero-allocation parser for an 0x21 reply to subcommand 0x02 (Device Info).
+    @inline(__always)
+    static func parseDeviceInfoReply(from report: UnsafeBufferPointer<UInt8>) -> DeviceInfo? {
+        guard report.count >= 27,
+              report[0] == subcmdReplyInputReportID,
+              (report[13] & 0x80) != 0,
+              report[14] == subcmdRequestDeviceInfo else {
+            return nil
+        }
+        return DeviceInfo(
+            firmwareMajor: report[15],
+            firmwareMinor: report[16],
+            controllerType: report[17],
+            macBytes: (report[19], report[20], report[21], report[22], report[23], report[24]),
+            spiColors: report[26]
+        )
+    }
+
+    static func parseDeviceInfoReply(from bytes: [UInt8]) -> DeviceInfo? {
+        bytes.withUnsafeBufferPointer { parseDeviceInfoReply(from: $0) }
     }
 
     /// Fixed 49-byte Joy-Con subcommand output report.

@@ -58,11 +58,13 @@ final class JoyConDeviceProcessor {
     private var baseline: (x: Double, y: Double)?
 
     private var sawStandardReport = false
+    private var loggedDeviceInfo = false
     private var connectedAt: TimeInterval = 0
     private var lastReportAt: TimeInterval = 0
     private var lastActivityAt: TimeInterval = 0
     private var lastRealInputAt: TimeInterval = 0
     private var lastHostWriteAt: TimeInterval = 0
+    private var keepAliveTick = 0
     private var initRetries = 0
     private var lastInitAttemptAt: TimeInterval = 0
 
@@ -113,11 +115,13 @@ final class JoyConDeviceProcessor {
         centerCount = 0
         baseline = nil
         sawStandardReport = false
+        loggedDeviceInfo = false
         connectedAt = now
         lastReportAt = now
         lastActivityAt = now
         lastRealInputAt = now
         lastHostWriteAt = now
+        keepAliveTick = 0
         initRetries = 0
         lastInitAttemptAt = now
         imuEnabled = false
@@ -136,9 +140,10 @@ final class JoyConDeviceProcessor {
         if externalDisconnect && !asleep && connectedAt > 0 {
             let uptime = max(0.0, now - connectedAt)
             let idleFor = max(0.0, now - lastRealInputAt)
+            let sinceWrite = max(0.0, now - lastHostWriteAt)
             log(String(
-                format: "Raw Joy-Con (%@) disconnected by controller/OS after %.0fs connected (%.0fs since last input)",
-                side.rawValue, uptime, idleFor
+                format: "Raw Joy-Con (%@) disconnected by controller/OS after %.0fs connected (%.0fs since last input, %.0fs since last host write)",
+                side.rawValue, uptime, idleFor, sinceWrite
             ))
         }
         let oldMask = prevButtonMask
@@ -147,6 +152,7 @@ final class JoyConDeviceProcessor {
         centerCount = 0
         baseline = nil
         sawStandardReport = false
+        loggedDeviceInfo = false
         imuEnabled = false
         sleepPhase = .monitoring
         buzzStopAt = nil
@@ -176,20 +182,30 @@ final class JoyConDeviceProcessor {
         }
     }
 
-    /// Process a single raw 0x30 report buffer. Returns `true` if the controller
-    /// was just instructed to enter HCI sleep (caller should detach the handle).
+    /// Process a single raw 0x30 (standard full) or 0x21 (subcommand reply) report
+    /// buffer. Returns `true` if the controller was just instructed to enter HCI sleep
+    /// (caller should detach the handle).
     @discardableResult
     func processReport(
         _ report: UnsafeBufferPointer<UInt8>,
         settings: NativeHIDSettings,
         now: TimeInterval
     ) -> Bool {
-        guard report.count >= 12, report[0] == JoyConProtocol.standardInputReportID else {
+        guard report.count >= 12 else { return false }
+        let reportID = report[0]
+        let isStandard = (reportID == JoyConProtocol.standardInputReportID)
+        let isSubcmdReply = (reportID == JoyConProtocol.subcmdReplyInputReportID)
+        guard isStandard || isSubcmdReply else {
             return false
         }
-        if !sawStandardReport {
+        if isStandard && !sawStandardReport {
             sawStandardReport = true
             log("Raw Joy-Con (\(side.rawValue)) standard input reports active")
+        }
+        if isSubcmdReply && !loggedDeviceInfo,
+           let info = JoyConProtocol.parseDeviceInfoReply(from: report) {
+            loggedDeviceInfo = true
+            log("Joy-Con (\(side.rawValue)) device info: \(info.logDescription)")
         }
         lastReportAt = now
 
@@ -258,12 +274,14 @@ final class JoyConDeviceProcessor {
                     }
 
                 case .preSleepIMU(var checker):
+                    guard isStandard else { break }
                     switch checker.observe(report: report, now: now) {
                     case .active:
                         let summary = checker.summary
-                        disableIMUIfNeeded()
+                        disableIMUIfNeeded(now: now)
                         sleepPhase = .monitoring
                         lastActivityAt = now
+                        refreshAwakeHostSession(now: now)
                         log("Raw Joy-Con (\(side.rawValue)) pre-sleep IMU check: \(summary.logDescription); staying awake")
                     case .idle:
                         let summary = checker.summary
@@ -310,12 +328,14 @@ final class JoyConDeviceProcessor {
                     break
 
                 case .warningRescue(var rescueChecker):
+                    guard isStandard else { break }
                     switch rescueChecker.observe(report: report, now: now) {
                     case .active:
                         let summary = rescueChecker.summary
-                        disableIMUIfNeeded()
+                        disableIMUIfNeeded(now: now)
                         sleepPhase = .monitoring
                         lastActivityAt = now
+                        refreshAwakeHostSession(now: now)
                         log("Raw Joy-Con (\(side.rawValue)) warning rescue motion detected (\(summary.logDescription)); cancelling sleep")
                     case .idle:
                         let summary = rescueChecker.summary
@@ -426,10 +446,10 @@ final class JoyConDeviceProcessor {
         }
     }
 
-    private func disableIMUIfNeeded() {
+    private func disableIMUIfNeeded(now: TimeInterval? = nil) {
         guard imuEnabled else { return }
         imuEnabled = false
-        _ = sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x00])
+        _ = sendSubcommand(JoyConProtocol.subcmdEnableIMU, payload: [0x00], now: now)
     }
 
     private func performSleep(
@@ -438,7 +458,7 @@ final class JoyConDeviceProcessor {
         now: TimeInterval
     ) -> Bool {
         stopBuzzIfDue(now: now, force: true)
-        disableIMUIfNeeded()
+        disableIMUIfNeeded(now: now)
         sleepPhase = .monitoring
         let label = idleSleepSeconds >= 60
             ? String(format: "%.0f min", idleSleepSeconds / 60.0)
@@ -448,7 +468,7 @@ final class JoyConDeviceProcessor {
             emitBlockingBuzz(long: true)
             sleepMicros(UInt32(JoyConProtocol.sleepBuzzSettleSeconds * 1_000_000))
         }
-        let slept = sendSubcommand(JoyConProtocol.subcmdSetHCIState, payload: [JoyConProtocol.hciStateSleep])
+        let slept = sendSubcommand(JoyConProtocol.subcmdSetHCIState, payload: [JoyConProtocol.hciStateSleep], now: now)
         handleDetached(isSleep: slept, now: now)
         return slept
     }
@@ -460,27 +480,47 @@ final class JoyConDeviceProcessor {
         // Nintendo Switch handshake so button-wake / Fast Connect always stays enabled.
         if initialAttach {
             _ = sendSubcommand(JoyConProtocol.subcmdSetLowPowerState, payload: [0x00], now: now)
+            // Query firmware version, controller type & MAC once for hardware diagnostics.
+            _ = sendSubcommand(JoyConProtocol.subcmdRequestDeviceInfo, payload: [], now: now)
         }
         // Assign solid Player 1 LED so pairing chase stops and third-party firmwares
         // do not time out assuming host handshake never completed.
         _ = sendSubcommand(JoyConProtocol.subcmdSetPlayerLights, payload: [JoyConProtocol.playerLightSolidOne], now: now)
     }
 
-    /// Periodically send a silent zero-amplitude rumble frame (0x10 neutral)
-    /// while awake and idle to keep Bluetooth ACL traffic bidirectional and
-    /// satisfy firmware host-activity watchdogs without vibrating or interrupting 0x30.
+    /// Re-assert host session via silent 0x01 subcommands after IMU detects handheld
+    /// activity and cancels sleep (resets host-activity watchdogs without vibrating).
+    private func refreshAwakeHostSession(now: TimeInterval) {
+        _ = sendSubcommand(JoyConProtocol.subcmdSetPlayerLights, payload: [JoyConProtocol.playerLightSolidOne], now: now, quiet: true)
+        _ = sendSubcommand(JoyConProtocol.subcmdSetReportMode, payload: [JoyConProtocol.standardInputReportID], now: now, quiet: true)
+    }
+
+    /// Periodically send a real lightweight 0x01 host subcommand (alternating
+    /// solid Player 1 LED refresh 0x30 and read-only Device Info query 0x02) every
+    /// 45s while awake and idle: zero vibration, zero LED flicker, zero SPI flash
+    /// write, forces bidirectional 0x01->0x21 subcommand traffic.
     private func sendKeepAliveIfDue(now: TimeInterval) {
         guard sawStandardReport, buzzStopAt == nil else { return }
         guard case .monitoring = sleepPhase else { return }
         guard (now - lastHostWriteAt) >= JoyConProtocol.keepAliveIntervalSeconds else { return }
-        let packet = JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble)
-        if sendReport(packet) {
-            lastHostWriteAt = now
+        let ok: Bool
+        if keepAliveTick % 2 == 0 {
+            ok = sendSubcommand(JoyConProtocol.subcmdSetPlayerLights, payload: [JoyConProtocol.playerLightSolidOne], now: now, quiet: true)
+        } else {
+            ok = sendSubcommand(JoyConProtocol.subcmdRequestDeviceInfo, payload: [], now: now, quiet: true)
+        }
+        if ok {
+            keepAliveTick &+= 1
         }
     }
 
     @discardableResult
-    private func sendSubcommand(_ subcommand: UInt8, payload: [UInt8], now: TimeInterval? = nil) -> Bool {
+    private func sendSubcommand(
+        _ subcommand: UInt8,
+        payload: [UInt8],
+        now: TimeInterval? = nil,
+        quiet: Bool = false
+    ) -> Bool {
         let report = JoyConProtocol.buildSubcommandReport(
             counter: nextCounter(),
             subcommand: subcommand,
@@ -489,7 +529,9 @@ final class JoyConDeviceProcessor {
         let ok = sendReport(report)
         if ok {
             if let now { lastHostWriteAt = now }
-            log(String(format: "Joy-Con (%@) subcommand 0x%02X sent (%d bytes)", side.rawValue, subcommand, report.count))
+            if !quiet {
+                log(String(format: "Joy-Con (%@) subcommand 0x%02X sent (%d bytes)", side.rawValue, subcommand, report.count))
+            }
         }
         return ok
     }
@@ -591,6 +633,64 @@ final class JoyConDeviceProcessor {
     }
 }
 
+/// Long-lived per-side buffer & C callback context owned by `NativeJoyConHIDManager`.
+///
+/// Never destroyed on sleep, disconnect, or stale timeout: its `rawBuffer`,
+/// `scratchBuffer`, and `opaqueContext` stay valid until `NativeJoyConHIDManager`
+/// finishes shutting down its HID RunLoop and closes `IOHIDManager`.
+/// This eliminates both `IOHIDDeviceRegisterInputReportCallback` context UAF and
+/// late-report heap corruption.
+final class HIDInputCallbackBridge {
+    let side: JoyConProtocol.Side
+    let rawBuffer: UnsafeMutablePointer<UInt8>
+    let scratchBuffer: UnsafeMutablePointer<UInt8>
+    let bufferSize: Int
+
+    private(set) var generation: UInt64 = 0
+    private(set) var activeGeneration: UInt64?
+    private var dispatchReport: ((UInt32, UnsafeMutablePointer<UInt8>, CFIndex) -> Void)?
+
+    init(side: JoyConProtocol.Side, bufferSize: Int = 64) {
+        self.side = side
+        self.bufferSize = bufferSize
+        self.rawBuffer = .allocate(capacity: bufferSize)
+        self.rawBuffer.initialize(repeating: 0, count: bufferSize)
+        self.scratchBuffer = .allocate(capacity: bufferSize)
+        self.scratchBuffer.initialize(repeating: 0, count: bufferSize)
+    }
+
+    deinit {
+        rawBuffer.deallocate()
+        scratchBuffer.deallocate()
+    }
+
+    var opaqueContext: UnsafeMutableRawPointer {
+        Unmanaged.passUnretained(self).toOpaque()
+    }
+
+    @discardableResult
+    func activate(handler: @escaping (UInt32, UnsafeMutablePointer<UInt8>, CFIndex) -> Void) -> UInt64 {
+        generation &+= 1
+        activeGeneration = generation
+        dispatchReport = handler
+        return generation
+    }
+
+    func deactivate(expectedGeneration: UInt64? = nil) {
+        if let expected = expectedGeneration, activeGeneration != expected {
+            return
+        }
+        activeGeneration = nil
+        dispatchReport = nil
+    }
+
+    @inline(__always)
+    func deliver(reportID: UInt32, ptr: UnsafeMutablePointer<UInt8>, length: CFIndex) {
+        guard activeGeneration != nil, let handler = dispatchReport else { return }
+        handler(reportID, ptr, length)
+    }
+}
+
 /// Pure-Swift event-driven macOS `IOKit.hid` `IOHIDManager` for Nintendo Switch
 /// Joy-Con (L) & (R).
 ///
@@ -601,26 +701,23 @@ final class JoyConDeviceProcessor {
 final class NativeJoyConHIDManager {
     private final class SlotContext {
         let side: JoyConProtocol.Side
-        unowned let owner: NativeJoyConHIDManager
         let device: IOHIDDevice
-        let rawBuffer: UnsafeMutablePointer<UInt8>
-        let scratchBuffer: UnsafeMutablePointer<UInt8>
-        let bufferSize = 64
+        let bridge: HIDInputCallbackBridge
+        var generation: UInt64
+        var isDetached = false
 
-        init(side: JoyConProtocol.Side, owner: NativeJoyConHIDManager, device: IOHIDDevice) {
+        init(side: JoyConProtocol.Side, device: IOHIDDevice, bridge: HIDInputCallbackBridge, generation: UInt64) {
             self.side = side
-            self.owner = owner
             self.device = device
-            self.rawBuffer = .allocate(capacity: bufferSize)
-            self.rawBuffer.initialize(repeating: 0, count: bufferSize)
-            self.scratchBuffer = .allocate(capacity: bufferSize)
-            self.scratchBuffer.initialize(repeating: 0, count: bufferSize)
+            self.bridge = bridge
+            self.generation = generation
         }
+    }
 
-        deinit {
-            rawBuffer.deallocate()
-            scratchBuffer.deallocate()
-        }
+    private static let inputReportCallback: IOHIDReportCallback = { context, result, _, _, reportID, reportPtr, reportLength in
+        guard result == kIOReturnSuccess, let context, reportLength > 0 else { return }
+        let bridge = Unmanaged<HIDInputCallbackBridge>.fromOpaque(context).takeUnretainedValue()
+        bridge.deliver(reportID: reportID, ptr: reportPtr, length: reportLength)
     }
 
     private let leftMapper: NativeKeyMapper
@@ -628,6 +725,10 @@ final class NativeJoyConHIDManager {
     private let onInput: (String, String) -> Void
     private let onStatusChange: (JoyConProtocol.Side, ControllerStatus) -> Void
     private let log: (String) -> Void
+
+    // Permanent per-side report buffers & C callback contexts (freed only in deinit
+    // after `stop()` has joined the HID RunLoop and closed `IOHIDManager`).
+    private let sideBridges: [JoyConProtocol.Side: HIDInputCallbackBridge]
 
     private let settingsLock = NSLock()
     private var settings: NativeHIDSettings
@@ -661,6 +762,14 @@ final class NativeJoyConHIDManager {
         self.onInput = onInput
         self.onStatusChange = onStatusChange
         self.log = log
+        self.sideBridges = [
+            .left: HIDInputCallbackBridge(side: .left),
+            .right: HIDInputCallbackBridge(side: .right)
+        ]
+    }
+
+    deinit {
+        stop()
     }
 
     func updateSettings(_ updated: NativeHIDSettings) {
@@ -707,13 +816,21 @@ final class NativeJoyConHIDManager {
         guard isRunning else { lifecycleLock.unlock(); return }
         isRunning = false
         let loop = runLoop
+        let onHIDThread = (Thread.current == thread)
         lifecycleLock.unlock()
-        if let loop {
+        guard let loop else { return }
+        if onHIDThread {
+            teardownOnHIDThread()
+            CFRunLoopStop(loop)
+        } else {
+            let done = DispatchSemaphore(value: 0)
             CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
                 self?.teardownOnHIDThread()
                 CFRunLoopStop(loop)
+                done.signal()
             }
             CFRunLoopWakeUp(loop)
+            _ = done.wait(timeout: .now() + .seconds(2))
         }
     }
 
@@ -800,7 +917,13 @@ final class NativeJoyConHIDManager {
         for side in Array(activeSlots.keys) {
             detachSlotOnHIDThread(side: side, isSleep: false)
         }
+        for bridge in sideBridges.values {
+            bridge.deactivate()
+        }
         if let manager = hidManager, let loop = CFRunLoopGetCurrent() {
+            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, selfPtr)
+            IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, selfPtr)
             IOHIDManagerUnscheduleFromRunLoop(manager, loop, CFRunLoopMode.defaultMode.rawValue)
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
             hidManager = nil
@@ -842,7 +965,18 @@ final class NativeJoyConHIDManager {
     }
 
     private func attachDeviceOnHIDThread(_ device: IOHIDDevice, side: JoyConProtocol.Side, now: TimeInterval) {
-        let slot = SlotContext(side: side, owner: self, device: device)
+        guard let bridge = sideBridges[side] else { return }
+        if let existing = activeSlots.removeValue(forKey: side) {
+            unregisterInputReportCallback(for: existing)
+        }
+
+        // Activate permanent bridge with a weak slot capture so the bridge never
+        // keeps a detached SlotContext alive.
+        let slot = SlotContext(side: side, device: device, bridge: bridge, generation: 0)
+        slot.generation = bridge.activate { [weak self, weak slot] reportID, ptr, length in
+            guard let self, let slot, !slot.isDetached else { return }
+            self.onInputReport(slot: slot, reportID: reportID, ptr: ptr, length: length)
+        }
         activeSlots[side] = slot
 
         let mapper = (side == .left) ? leftMapper : rightMapper
@@ -850,7 +984,7 @@ final class NativeJoyConHIDManager {
             side: side,
             mapper: mapper,
             sendReport: { [weak slot] bytes in
-                guard let slot, !bytes.isEmpty else { return false }
+                guard let slot, !slot.isDetached, !bytes.isEmpty else { return false }
                 let reportID = CFIndex(bytes[0])
                 let result = bytes.withUnsafeBufferPointer { ptr -> IOReturn in
                     guard let base = ptr.baseAddress else { return kIOReturnBadArgument }
@@ -866,17 +1000,12 @@ final class NativeJoyConHIDManager {
         )
         processors[side] = processor
 
-        let slotPtr = Unmanaged.passUnretained(slot).toOpaque()
         IOHIDDeviceRegisterInputReportCallback(
             device,
-            slot.rawBuffer,
-            CFIndex(slot.bufferSize),
-            { context, result, _, _, reportID, reportPtr, reportLength in
-                guard result == kIOReturnSuccess, let context, reportLength > 0 else { return }
-                let slot = Unmanaged<SlotContext>.fromOpaque(context).takeUnretainedValue()
-                slot.owner.onInputReport(slot: slot, reportID: reportID, ptr: reportPtr, length: reportLength)
-            },
-            slotPtr
+            bridge.rawBuffer,
+            CFIndex(bridge.bufferSize),
+            Self.inputReportCallback,
+            bridge.opaqueContext
         )
 
         processor.handleAttached(now: now)
@@ -884,15 +1013,35 @@ final class NativeJoyConHIDManager {
     }
 
     private func onDeviceRemoved(_ device: IOHIDDevice) {
-        guard let side = side(for: device),
-              let slot = activeSlots[side],
-              slot.device === device else { return }
+        guard let side = side(for: device) else { return }
+        if sleepingDeviceID[side] == ObjectIdentifier(device) {
+            sleepingDeviceID.removeValue(forKey: side)
+        }
+        guard let slot = activeSlots[side], slot.device === device else { return }
         detachSlotOnHIDThread(side: side, isSleep: false, externalDisconnect: true)
+    }
+
+    /// Single authoritative unregistration path for `IOHIDDeviceRegisterInputReportCallback`.
+    ///
+    /// Apple IOKit indexes input-report callbacks in a CFSet keyed by `context`.
+    /// Passing `nil` for `context` leaves the old entry active and causes a UAF
+    /// crash when the next in-flight report arrives after sleep/detach (JH-01).
+    private func unregisterInputReportCallback(for slot: SlotContext) {
+        guard !slot.isDetached else { return }
+        slot.isDetached = true
+        slot.bridge.deactivate(expectedGeneration: slot.generation)
+        IOHIDDeviceRegisterInputReportCallback(
+            slot.device,
+            slot.bridge.rawBuffer,
+            CFIndex(slot.bridge.bufferSize),
+            nil,
+            slot.bridge.opaqueContext
+        )
     }
 
     private func detachSlotOnHIDThread(side: JoyConProtocol.Side, isSleep: Bool, externalDisconnect: Bool = false) {
         guard let slot = activeSlots.removeValue(forKey: side) else { return }
-        IOHIDDeviceRegisterInputReportCallback(slot.device, slot.rawBuffer, CFIndex(slot.bufferSize), nil, nil)
+        unregisterInputReportCallback(for: slot)
         processors[side]?.handleDetached(
             isSleep: isSleep,
             externalDisconnect: externalDisconnect,
@@ -909,7 +1058,7 @@ final class NativeJoyConHIDManager {
         ptr: UnsafeMutablePointer<UInt8>,
         length: CFIndex
     ) {
-        guard let processor = processors[slot.side], activeSlots[slot.side] === slot else { return }
+        guard !slot.isDetached, let processor = processors[slot.side], activeSlots[slot.side] === slot else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let settings = currentSettings()
 
@@ -918,10 +1067,10 @@ final class NativeJoyConHIDManager {
         let idByte = UInt8(truncatingIfNeeded: reportID)
         let buffer: UnsafeBufferPointer<UInt8>
         if idByte != 0 && ptr[0] != idByte {
-            let copyCount = min(Int(length), slot.bufferSize - 1)
-            slot.scratchBuffer[0] = idByte
-            slot.scratchBuffer.advanced(by: 1).update(from: ptr, count: copyCount)
-            buffer = UnsafeBufferPointer(start: slot.scratchBuffer, count: copyCount + 1)
+            let copyCount = min(Int(length), slot.bridge.bufferSize - 1)
+            slot.bridge.scratchBuffer[0] = idByte
+            slot.bridge.scratchBuffer.advanced(by: 1).update(from: ptr, count: copyCount)
+            buffer = UnsafeBufferPointer(start: slot.bridge.scratchBuffer, count: copyCount + 1)
         } else {
             buffer = UnsafeBufferPointer(start: ptr, count: Int(length))
         }
@@ -933,9 +1082,7 @@ final class NativeJoyConHIDManager {
             // a manual wake (new IOHIDDevice instance) reconnects instantly.
             sleepingDeviceID[slot.side] = ObjectIdentifier(slot.device)
             if let removed = activeSlots.removeValue(forKey: slot.side) {
-                IOHIDDeviceRegisterInputReportCallback(
-                    removed.device, removed.rawBuffer, CFIndex(removed.bufferSize), nil, nil
-                )
+                unregisterInputReportCallback(for: removed)
             }
             if activeSlots.isEmpty {
                 stopTickTimerOnHIDThread()
@@ -987,9 +1134,7 @@ final class NativeJoyConHIDManager {
             guard let processor = processors[side] else { continue }
             if processor.tick(now: now) {
                 if let removed = activeSlots.removeValue(forKey: side) {
-                    IOHIDDeviceRegisterInputReportCallback(
-                        removed.device, removed.rawBuffer, CFIndex(removed.bufferSize), nil, nil
-                    )
+                    unregisterInputReportCallback(for: removed)
                 }
                 // If macOS Bluetooth kept the same IOHIDDevice open without a removal
                 // callback, retry re-sending 0x03 0x30 after 2 seconds.

@@ -2,6 +2,14 @@
 
 本文件记录对使用者可见的变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.1] — 2026-12-12
+
+### 修复
+
+- **彻底根治自动休眠后 `NativeJoyConHIDManager.onInputReport` 段错误崩溃（JH-01，P0）。** `v0.3.0` 注销 `IOHIDDeviceRegisterInputReportCallback` 时误传 `context = nil`，Apple IOKit 的 `CFSet` 无法匹配原回调条目，导致休眠释放 `SlotContext` 与缓冲区后约 100ms 内到达的在途 `0x30` 报文触发空指针 `SIGSEGV` 及缓冲区释放后写入。现改用随 `NativeJoyConHIDManager` 全生命周期常驻的 `HIDInputCallbackBridge`（固定每侧静态缓冲与不可悬空 `opaqueContext`），统一由 `unregisterInputReportCallback` 传入注册时的同一 `context` 精确注销，并在 `stop()` 同步等待 HID RunLoop 清空全部回调与关闭 `IOHIDManager` 后再返回；同时新增契约断言永久禁止 `context = nil` 注销写法
+- **升级 `0x01` 子命令保活与硬件设备指纹日志（JH-03，P1）。** 首次连接增加 `0x02`（Request Device Info）并在 `runtime.log` 记录固件版本/手柄类型/MAC 后缀；`processReport` 同步支持 `0x21` 子命令回复帧的按键/摇杆/电量解析（零丢键）；45 秒保活从 `0x10` 空震动升级为交替发送无感 `0x01` 主机子命令（`0x30 0x01` 刷新常亮灯 / `0x02` 轻查设备信息），IMU 识别握持取消休眠时立即补发 `0x30 0x01` + `0x03 0x30` 刷新会话；外部断连日志补充 `since last host write` 便于精准溯源
+- **优化 Antigravity / Electron 应用内 `X` 键聚焦输入框（JH-02，P2）。** `InputFocus` 扫描前自动对目标应用启用 `AXManualAccessibility = true` 展开 Electron WebView 辅助功能树，优先遍历 `AXVisibleChildren` 跳过折叠文件树提速扫描，过滤 `AXSearchField`、带搜索/筛选语义的单行框及宽窗口顶部窄搜索栏（如 `246×31@154`），精准优先命中窗口下半区多行聊天输入框
+
 ## [0.3.0] — 2026-12-09
 
 ### 架构跃迁（方案 B：纯 Swift 原生 `IOKit` 单进程运行时）

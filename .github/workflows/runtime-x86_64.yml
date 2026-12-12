@@ -10,14 +10,10 @@ name: Build x86_64 Python runtime
 # 永远不会出现的 runner。改标签前先确认它还在 actions/runner-images 的
 # README 里列着。
 on:
-  # release.yml 调用它来取 Intel 那一份 Runtime，构建步骤只此一处。
+  # Legacy Python runtime workflow (superseded by pure Swift Universal builds in v0.3.0+).
+  # Kept callable/manual only so it never consumes macOS runner slots on normal pushes.
   workflow_call: {}
   workflow_dispatch: {}
-  push:
-    paths:
-      - "src/**"
-      - "requirements-macos-runtime.txt"
-      - "scripts/build-python-runtime.sh"
 
 jobs:
   build:

@@ -743,6 +743,16 @@ swift_hid = read("macos", "JoyHarnessNative", "NativeJoyConHIDManager.swift")
 check("forEachIMUSample" in swift_proto and "warningSettling" in swift_hid and "warningRescue" in swift_hid,
       "v0.3.0 handheld IMU guard lost 180Hz 3-frame sampling or post-buzz settle/rescue window")
 
+# JH-01 regression guard: unregistering IOHIDDeviceRegisterInputReportCallback
+# with context=nil leaves the original (callback, context) registered in IOKit's
+# CFSet and crashes with EXC_BAD_ACCESS 100ms after sleep.
+forbid(swift_hid, "nil, nil)",
+       "NativeJoyConHIDManager passes context=nil when unregistering an IOKit callback (JH-01 UAF)")
+check("HIDInputCallbackBridge" in swift_hid and "unregisterInputReportCallback(" in swift_hid,
+      "NativeJoyConHIDManager lost permanent HIDInputCallbackBridge / centralized unregister guard (JH-01)")
+check("AXManualAccessibility" in input_focus and "kAXSearchFieldSubrole" in input_focus,
+      "InputFocus lost Electron AXManualAccessibility activation or AXSearchField filtering (JH-02)")
+
 # --------------------------------------------------------------------------
 if FAILURES:
     print(f"Native UI contract verification FAILED ({len(FAILURES)} of {CHECKS} checks):")
