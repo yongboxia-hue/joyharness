@@ -1,5 +1,5 @@
 {
-  "config_version": 9,
+  "config_version": 10,
   "description": "JoyHarness 默认按键映射：左右手柄按位置互为镜像",
   "deadzone": 0.2,
   "poll_interval": 0.01,
@@ -10,6 +10,7 @@
   "idle_sleep_minutes": 10,
   "idle_sleep_imu_enabled": true,
   "idle_sleep_buzz_enabled": true,
+  "keep_alive_enabled": true,
   "selected_apps": [],
   "scripts": {},
   "profiles": {

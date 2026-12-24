@@ -753,6 +753,32 @@ check("HIDInputCallbackBridge" in swift_hid and "unregisterInputReportCallback("
 check("AXManualAccessibility" in input_focus and "kAXSearchFieldSubrole" in input_focus,
       "InputFocus lost Electron AXManualAccessibility activation or AXSearchField filtering (JH-02)")
 
+# JH-05 regression guards: never enable 0x48 vibration permanently at init, never
+# resend 0x30 player lights in periodic keep-alive or IMU awake refresh, and keep
+# `keep_alive_enabled` wired into both config/user.json and NativeHIDSettings.
+check(isinstance(config.get("keep_alive_enabled"), bool),
+      "config/user.json must define boolean keep_alive_enabled (JH-05)")
+check('config["keep_alive_enabled"]' in swift_hid and "keepAliveEnabled" in swift_hid,
+      "NativeHIDSettings no longer reads keep_alive_enabled from user.json (JH-05)")
+init_fn_match = re.search(r"private func sendInitSubcommands\(.*?\n    \}", swift_hid, re.S)
+check(init_fn_match is not None
+      and "subcmdEnableVibration, payload: [0x01]" not in init_fn_match.group(0)
+      and "subcmdEnableVibration, payload: [0x00]" in init_fn_match.group(0),
+      "sendInitSubcommands must keep 0x48 vibration disabled by default (JH-05)",
+      "leaving 0x48 enabled causes third-party ERM controllers to vibrate on neutral subcommand packets")
+ka_fn_match = re.search(r"private func sendKeepAliveIfDue\(.*?\n    \}", swift_hid, re.S)
+check(ka_fn_match is not None
+      and "subcmdSetPlayerLights" not in ka_fn_match.group(0)
+      and "settings.keepAliveEnabled" in ka_fn_match.group(0),
+      "sendKeepAliveIfDue must respect keepAliveEnabled and never resend 0x30 player lights (JH-05)")
+refresh_fn_match = re.search(r"private func refreshAwakeHostSession\(.*?\n    \}", swift_hid, re.S)
+check(refresh_fn_match is not None
+      and "subcmdSetPlayerLights" not in refresh_fn_match.group(0)
+      and "settings.keepAliveEnabled" in refresh_fn_match.group(0),
+      "refreshAwakeHostSession must respect keepAliveEnabled and never resend 0x30 player lights (JH-05)")
+check("enableVibrationIfNeeded(" in swift_hid and "disableVibrationIfNeeded(" in swift_hid,
+      "JoyConDeviceProcessor lost paired on-demand 0x48 vibration enable/disable guards (JH-05)")
+
 # --------------------------------------------------------------------------
 if FAILURES:
     print(f"Native UI contract verification FAILED ({len(FAILURES)} of {CHECKS} checks):")

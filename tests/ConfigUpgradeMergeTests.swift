@@ -121,11 +121,13 @@ enum ConfigUpgradeMergeTests {
         incomingWithScripts["scripts"] = [:]
         incomingWithScripts["idle_sleep_imu_enabled"] = true
         incomingWithScripts["idle_sleep_buzz_enabled"] = true
+        incomingWithScripts["keep_alive_enabled"] = true
         let mergedScripts = ConfigMerge.merge(installed: withScripts, incoming: incomingWithScripts, baseline: baseline)
         let savedScripts = mergedScripts["scripts"] as? [String: Any]
         check(savedScripts?["pick_elem"] != nil, "user custom scripts survive a config upgrade")
         check((mergedScripts["idle_sleep_imu_enabled"] as? Bool) == true, "new sleep IMU default is added on upgrade")
         check((mergedScripts["idle_sleep_buzz_enabled"] as? Bool) == true, "new sleep buzz default is added on upgrade")
+        check((mergedScripts["keep_alive_enabled"] as? Bool) == true, "new keep_alive_enabled default is added on upgrade")
 
         // Switching a button's action type (e.g. short_long -> passthrough) must
         // stay atomic instead of producing a hybrid dict with stray short/long keys.

@@ -221,6 +221,33 @@ enum InputFocus {
                 isWebLikeApp: sawWebArea || isLikelyWebOrElectronBundle(app.bundleIdentifier)
             )
         }
+        // Cold-start Electron/Chromium retry: the first time AXManualAccessibility
+        // is flipped on, Chromium populates its WebArea AX tree asynchronously over
+        // ~50-100ms. If no WebArea was visible yet and ample budget remains, pause
+        // briefly and rescan the focused window once.
+        if selectedIndex == nil,
+           !sawWebArea,
+           isLikelyWebOrElectronBundle(app.bundleIdentifier),
+           let window = primaryWindow,
+           (deadline - CFAbsoluteTimeGetCurrent()) > 0.35 {
+            Thread.sleep(forTimeInterval: 0.08)
+            visited = 0
+            candidates.removeAll(keepingCapacity: true)
+            collect(
+                from: window,
+                depth: 0,
+                visited: &visited,
+                deadline: deadline,
+                preferVisibleChildren: true,
+                sawWebArea: &sawWebArea,
+                into: &candidates
+            )
+            selectedIndex = selectBestCandidateIndex(
+                from: candidates.map(\.descriptor),
+                windowFrame: windowFrame,
+                isWebLikeApp: true
+            )
+        }
 
         guard let bestIndex = selectedIndex else {
             // Nothing convincing. Do nothing rather than guess into a search bar.

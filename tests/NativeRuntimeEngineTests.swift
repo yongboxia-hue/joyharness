@@ -181,7 +181,24 @@ enum NativeRuntimeEngineTests {
         var hugeSleep = base
         hugeSleep["idle_sleep_minutes"] = 99999.0
         try assertTrue(!NativeConfigValidator.validate(hugeSleep).isEmpty, "accepted huge idle_sleep_minutes")
-        print("  ok   config validator fuzz")
+        let boolFields = ["idle_sleep_imu_enabled", "idle_sleep_buzz_enabled", "stick_enabled", "keep_alive_enabled"]
+        for field in boolFields {
+            for bad in ["yes" as Any, 1, 0, NSNull()] {
+                var c = base
+                c[field] = bad
+                try assertTrue(!NativeConfigValidator.validate(c).isEmpty, "accepted non-bool \(field)=\(bad)")
+            }
+            var good = base
+            good[field] = false
+            try assertTrue(NativeConfigValidator.validate(good).isEmpty, "rejected valid \(field)=false")
+        }
+        var kaOff = base
+        kaOff["keep_alive_enabled"] = false
+        try assertTrue(!NativeHIDSettings.from(config: kaOff).keepAliveEnabled, "NativeHIDSettings ignored keep_alive_enabled=false")
+        var kaDefault = base
+        kaDefault.removeValue(forKey: "keep_alive_enabled")
+        try assertTrue(NativeHIDSettings.from(config: kaDefault).keepAliveEnabled, "NativeHIDSettings keep_alive_enabled default should be true")
+        print("  ok   config validator fuzz & keep_alive_enabled settings parsing")
     }
 
     static func testProtocolParityAndDecoding() throws {
@@ -688,6 +705,9 @@ enum NativeRuntimeEngineTests {
                 if proc.sleepPhaseLabel == "warningRescue" { break }
             }
             try assertTrue(proc.sleepPhaseLabel == "warningRescue", "failed to enter warningRescue")
+            try assertTrue(!proc.isVibrationEnabled, "vibration 0x48 stayed enabled after warning buzz settled (JH-05)")
+            let rescueVib = sent().filter { $0.first == 0x01 && $0[10] == 0x48 }.map { $0[11] }
+            try assertTrue(rescueVib == [0x00, 0x01, 0x00], "warning buzz must pair 0x48[01]/0x48[00], got \(rescueVib)")
 
             // 0.5s into rescue window, user feels buzz and flicks wrist gently (~110 LSB swing over 4 frames)
             for _ in 0..<30 {
@@ -732,8 +752,8 @@ enum NativeRuntimeEngineTests {
                 buttonByte3: 1 << 3
             )
             let slept = pressA.withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
-            try assertTrue(!slept && proc.sleepPhaseLabel == "monitoring" && !proc.isIMUEnabled,
-                           "button press during \(targetPhase) failed to cancel cleanly")
+            try assertTrue(!slept && proc.sleepPhaseLabel == "monitoring" && !proc.isIMUEnabled && !proc.isVibrationEnabled,
+                           "button press during \(targetPhase) failed to cancel cleanly (IMU or 0x48 leaked)")
             try assertTrue(!sent().contains { $0.first == 0x01 && $0[10] == 0x06 }, "sent 0x06 after button cancel")
             try assertTrue(logs().contains { $0.contains("sleep warning cancelled by user input") },
                            "missing user-input cancel log for \(targetPhase)")
@@ -770,9 +790,11 @@ enum NativeRuntimeEngineTests {
             deskPacket().withUnsafeBufferPointer { _ = proc.processReport($0, settings: settings, now: now) }
             now = 161.0
             let slept = deskPacket().withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
-            try assertTrue(slept, "IMU=false/Buzz=true failed to sleep")
+            try assertTrue(slept && !proc.isIMUEnabled && !proc.isVibrationEnabled, "IMU=false/Buzz=true failed to sleep cleanly")
             try assertTrue(sent().filter { $0.first == 0x01 && $0[10] == 0x40 }.isEmpty, "IMU=false sent 0x40")
             try assertTrue(sent().filter { $0.first == 0x10 }.count == 2, "IMU=false/Buzz=true missing long buzz")
+            let vibSubcmds = sent().filter { $0.first == 0x01 && $0[10] == 0x48 }.map { $0[11] }
+            try assertTrue(vibSubcmds == [0x00, 0x01, 0x00], "expected init 0x48[00] + paired final buzz 0x48[01]/0x48[00], got \(vibSubcmds)")
             try assertTrue(sent().contains { $0.first == 0x01 && $0[10] == 0x06 }, "missing 0x06")
         }
 
@@ -864,15 +886,18 @@ enum NativeRuntimeEngineTests {
                 let pkt = makeIMUPacket(frames: frames, buttonByte3: pressBtn)
                 slept = pkt.withUnsafeBufferPointer { proc.processReport($0, settings: settings, now: now) }
                 if step % 3 == 0 && !slept {
-                    _ = proc.tick(now: now)
+                    _ = proc.tick(now: now, settings: settings)
                 }
 
-                // Core invariant: monitoring state NEVER leaves IMU enabled.
+                // Core invariants: monitoring state NEVER leaves IMU or vibration enabled.
                 if proc.sleepPhaseLabel == "monitoring" {
                     try assertTrue(!proc.isIMUEnabled, "trial \(trial) step \(step): IMU leaked in monitoring")
+                    if !proc.hasActiveBuzz {
+                        try assertTrue(!proc.isVibrationEnabled, "trial \(trial) step \(step): vibration 0x48 leaked in monitoring")
+                    }
                 }
                 if slept {
-                    try assertTrue(!proc.isIMUEnabled && proc.asleep, "trial \(trial): slept with IMU still on")
+                    try assertTrue(!proc.isIMUEnabled && !proc.isVibrationEnabled && proc.asleep, "trial \(trial): slept with IMU or vibration still on")
                     let lastSub = sent.last { $0.first == 0x01 }
                     try assertTrue(lastSub != nil && lastSub![10] == 0x06, "trial \(trial): last subcmd before sleep wasn't 0x06")
                     break
@@ -880,8 +905,8 @@ enum NativeRuntimeEngineTests {
             }
             if !slept {
                 proc.handleDetached(isSleep: false, now: now)
-                try assertTrue(!proc.isIMUEnabled && proc.sleepPhaseLabel == "monitoring",
-                               "trial \(trial): detach left IMU or sleepPhase dirty")
+                try assertTrue(!proc.isIMUEnabled && !proc.isVibrationEnabled && proc.sleepPhaseLabel == "monitoring",
+                               "trial \(trial): detach left IMU, vibration, or sleepPhase dirty")
             }
         }
         print("  ok   100 randomized IMU + warning-rescue traces (zero IMU leaks, clean transitions)")
@@ -1025,20 +1050,23 @@ enum NativeRuntimeEngineTests {
             log: { logs.append($0) }
         )
         proc.handleAttached(now: now)
-        try assertTrue(sentReports.count == 5, "expected 0x03, 0x48, 0x08, 0x02 & 0x30 init subcommands, got \(sentReports.count)")
+        try assertTrue(sentReports.count == 5, "expected 0x03, 0x48[00], 0x08, 0x02 & 0x30 init subcommands, got \(sentReports.count)")
         try assertTrue(sentReports[0][10] == 0x03 && sentReports[0][11] == 0x30, "expected 0x03 0x30")
-        try assertTrue(sentReports[1][10] == 0x48 && sentReports[1][11] == 0x01, "expected 0x48 0x01")
+        try assertTrue(sentReports[1][10] == 0x48 && sentReports[1][11] == 0x00, "expected 0x48 0x00 vibration off by default (JH-05)")
         try assertTrue(sentReports[2][10] == 0x08 && sentReports[2][11] == 0x00, "expected 0x08 0x00 clear low-power")
         try assertTrue(sentReports[3][10] == 0x02, "expected 0x02 request device info")
         try assertTrue(sentReports[4][10] == 0x30 && sentReports[4][11] == 0x01, "expected 0x30 0x01 player LED solid")
+        try assertTrue(!proc.isVibrationEnabled, "vibration must stay disabled after init")
 
-        // Verify init retry before first 0x30 does NOT resend 0x08 or 0x02 (zero SPI flash wear)
+        // Verify init retry before first 0x30 does NOT resend 0x48, 0x08, or 0x02 (zero SPI wear, vibration stays off)
         let beforeRetry = sentReports.count
         _ = proc.tick(now: now + 0.9)
         let retryPackets = Array(sentReports.dropFirst(beforeRetry))
-        try assertTrue(retryPackets.count == 3
-                       && !retryPackets.contains(where: { $0[10] == 0x08 || $0[10] == 0x02 }),
-                       "init retry should resend 0x03/0x48/0x30 without 0x08/0x02")
+        try assertTrue(retryPackets.count == 2
+                       && retryPackets[0][10] == 0x03
+                       && retryPackets[1][10] == 0x30
+                       && !retryPackets.contains(where: { $0[10] == 0x48 || $0[10] == 0x08 || $0[10] == 0x02 }),
+                       "init retry should resend 0x03/0x30 only, without 0x48/0x08/0x02")
 
         // Feed an 0x21 Device Info reply (subcmd 0x02) carrying button A down & battery level 3:
         // must parse firmware fingerprint ONCE AND still dispatch button press cleanly!
@@ -1079,42 +1107,59 @@ enum NativeRuntimeEngineTests {
         try assertTrue(logs.contains(where: { $0.contains("disconnected by controller/OS") && $0.contains("since last host write") }),
                        "missing external disconnect audit log with host-write timestamp")
 
-        // Trigger non-blocking buzz and verify neutral rumble sent after deadline; also verify
-        // 45s keep-alive sends real 0x01 subcommands alternating 0x30 (LED) & 0x02 (DeviceInfo).
+        // Trigger non-blocking buzz and verify paired 0x48 [0x01] -> 0x10 buzz -> 0x10 neutral -> 0x48 [0x00] (JH-05),
+        // then verify 45s keep-alive sends ONLY read-only 0x02 (never resends 0x30) and respects keep_alive_enabled=false.
         now += 20.0
         proc.handleAttached(now: now)
         var idlePkt = pkt
         idlePkt[3] = 0
-        let noSleep = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 0.0,
-                                        idleSleepIMUEnabled: false, idleSleepBuzzEnabled: false)
-        idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleep, now: now) }
+        let noSleepKAOn = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 0.0,
+                                            idleSleepIMUEnabled: false, idleSleepBuzzEnabled: false,
+                                            keepAliveEnabled: true)
+        idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleepKAOn, now: now) }
         let beforeBuzz = sentReports.count
         proc.triggerBuzz(long: false, now: now)
-        try assertTrue(sentReports.count == beforeBuzz + 1 && sentReports.last?[0] == 0x10, "buzz start not sent")
+        let buzzStartPkts = Array(sentReports.dropFirst(beforeBuzz))
+        try assertTrue(buzzStartPkts.count == 2
+                       && buzzStartPkts[0][0] == 0x01 && buzzStartPkts[0][10] == 0x48 && buzzStartPkts[0][11] == 0x01
+                       && buzzStartPkts[1][0] == 0x10 && Array(buzzStartPkts[1][2..<10]) == JoyConProtocol.buzzRumble,
+                       "buzz start must send 0x48 [0x01] then 0x10 buzzRumble (JH-05)")
+        try assertTrue(proc.isVibrationEnabled, "vibration flag should be active while buzzing")
         now += 0.06
-        proc.tick(now: now)
-        try assertTrue(sentReports.count == beforeBuzz + 2 && Array(sentReports.last![2..<10]) == JoyConProtocol.neutralRumble,
-                       "neutral rumble stop not sent after deadline")
+        proc.tick(now: now, settings: noSleepKAOn)
+        let buzzStopPkts = Array(sentReports.dropFirst(beforeBuzz + 2))
+        try assertTrue(buzzStopPkts.count == 2
+                       && buzzStopPkts[0][0] == 0x10 && Array(buzzStopPkts[0][2..<10]) == JoyConProtocol.neutralRumble
+                       && buzzStopPkts[1][0] == 0x01 && buzzStopPkts[1][10] == 0x48 && buzzStopPkts[1][11] == 0x00,
+                       "buzz stop must send 0x10 neutralRumble then 0x48 [0x00] (JH-05)")
+        try assertTrue(!proc.isVibrationEnabled, "vibration flag must return to false immediately after buzz")
 
-        // Advance 46s with auto-sleep disabled: expect 1st keep-alive = 0x01 subcmd 0x30 0x01
-        let beforeKA1 = sentReports.count
-        now += 46.0
-        idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleep, now: now) }
-        try assertTrue(sentReports.count == beforeKA1 + 1
-                       && sentReports.last?[0] == 0x01
-                       && sentReports.last?[10] == JoyConProtocol.subcmdSetPlayerLights
-                       && sentReports.last?[11] == JoyConProtocol.playerLightSolidOne,
-                       "expected 1st 45s keep-alive to send subcmd 0x30 0x01")
+        // Advance 3 consecutive 46s cycles with keep_alive_enabled=true:
+        // every keep-alive MUST be read-only 0x02 and NEVER resend 0x30 (Player Lights).
+        for cycle in 1...3 {
+            let beforeKA = sentReports.count
+            now += 46.0
+            idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleepKAOn, now: now) }
+            let kaPkts = Array(sentReports.dropFirst(beforeKA))
+            try assertTrue(kaPkts.count == 1
+                           && kaPkts[0][0] == 0x01
+                           && kaPkts[0][10] == JoyConProtocol.subcmdRequestDeviceInfo,
+                           "keep-alive cycle \(cycle) must send only 0x02, got \(kaPkts.map { $0.prefix(12) })")
+            try assertTrue(!kaPkts.contains(where: { $0[0] == 0x01 && $0[10] == JoyConProtocol.subcmdSetPlayerLights }),
+                           "keep-alive cycle \(cycle) must NEVER resend 0x30 (JH-05)")
+        }
 
-        // Advance another 46s: expect 2nd keep-alive = 0x01 subcmd 0x02 (Request Device Info)
-        let beforeKA2 = sentReports.count
-        now += 46.0
-        idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleep, now: now) }
-        try assertTrue(sentReports.count == beforeKA2 + 1
-                       && sentReports.last?[0] == 0x01
-                       && sentReports.last?[10] == JoyConProtocol.subcmdRequestDeviceInfo,
-                       "expected 2nd 45s keep-alive to send subcmd 0x02")
-        print("  ok   JoyConDeviceProcessor Switch init, 0x21 reply, 45s 0x01 keepalive & disconnect audit")
+        // Hot-reload keep_alive_enabled=false: neither processReport nor tick may emit any packet!
+        let noSleepKAOff = NativeHIDSettings(deadzone: 0.2, stickMode: "4dir", idleSleepMinutes: 0.0,
+                                             idleSleepIMUEnabled: false, idleSleepBuzzEnabled: false,
+                                             keepAliveEnabled: false)
+        let beforeDisabled = sentReports.count
+        now += 100.0
+        idlePkt.withUnsafeBufferPointer { _ = proc.processReport($0, settings: noSleepKAOff, now: now) }
+        _ = proc.tick(now: now + 0.5, settings: noSleepKAOff)
+        try assertTrue(sentReports.count == beforeDisabled,
+                       "keep_alive_enabled=false emitted \(sentReports.count - beforeDisabled) unexpected packets (JH-05)")
+        print("  ok   JH-05 on-demand 0x48 vibration, read-only 0x02 keepalive, keep_alive_enabled=false & disconnect audit")
     }
 
     static func testCallbackBridgeSafetyAndLateReports(_ config: [String: Any]) throws {

@@ -124,7 +124,7 @@ def validate_config(config: dict) -> list[str]:
     if not _is_finite_number(idle_sleep) or not (0.0 <= idle_sleep <= 1440.0):
         errors.append(f"idle_sleep_minutes must be between 0 and 1440, got {idle_sleep}")
 
-    for flag_name in ("idle_sleep_imu_enabled", "idle_sleep_buzz_enabled", "stick_enabled"):
+    for flag_name in ("idle_sleep_imu_enabled", "idle_sleep_buzz_enabled", "stick_enabled", "keep_alive_enabled"):
         if flag_name in config and not isinstance(config[flag_name], bool):
             errors.append(f"{flag_name} must be a boolean, got {config[flag_name]!r}")
 

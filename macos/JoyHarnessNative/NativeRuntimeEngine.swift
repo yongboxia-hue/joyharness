@@ -128,7 +128,7 @@ enum NativeConfigValidator {
                 return errors
             }
         }
-        for flag in ["idle_sleep_imu_enabled", "idle_sleep_buzz_enabled", "stick_enabled"] {
+        for flag in ["idle_sleep_imu_enabled", "idle_sleep_buzz_enabled", "stick_enabled", "keep_alive_enabled"] {
             if let raw = config[flag], !(raw is Bool) {
                 errors.append("\(flag) must be a boolean")
             }
