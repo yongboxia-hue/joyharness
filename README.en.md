@@ -80,6 +80,10 @@ In daily use this is the only buzz. Everything else has its result the moment yo
 
 Reading buttons needs the controller to keep reporting, so while connected it never goes to sleep on its own. **Sleeping when idle is on by default**: after 10 idle minutes the controller disconnects and powers off, and any button wakes and reconnects it. To turn it off, go to Settings → Preferences and switch off Sleep the controller when idle.
 
+## Anonymous stats
+
+To understand upgrade rates and device compatibility, JoyHarness sends at most one tiny anonymous heartbeat per day containing only: a random install ID, app version, macOS version, CPU architecture, interface locale, and whether a Joy-Con is connected. It never sends keystrokes, audio, dictated text, usernames, hardware serials, or raw IP addresses. You can switch off **Send anonymous usage stats** anytime in Settings → Preferences.
+
 ## Known limits
 
 - The stick's four directions can only be changed in the config file

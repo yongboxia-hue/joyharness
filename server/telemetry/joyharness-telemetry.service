@@ -1,0 +1,21 @@
+[Unit]
+Description=JoyHarness anonymous telemetry heartbeat collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/joyharness-telemetry
+EnvironmentFile=/home/ubuntu/.config/joyharness-telemetry/admin.env
+ExecStart=/usr/bin/python3 /home/ubuntu/joyharness-telemetry/server.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/home/ubuntu/.local/share/joyharness-telemetry
+
+[Install]
+WantedBy=multi-user.target

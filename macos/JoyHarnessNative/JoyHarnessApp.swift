@@ -38,6 +38,7 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     // Created once and kept for the app's lifetime: Sparkle's scheduled check
     // only runs while its updater is alive.
     private let updateManager = UpdateManager()
+    private let telemetryManager = TelemetryManager()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.current = self
@@ -61,6 +62,13 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         }
         AppState.shared.refreshStatus()
         AppState.shared.refreshPermissions()
+        telemetryManager.setStatusProvider {
+            let state = AppState.shared
+            let count = (state.leftController.connected ? 1 : 0)
+                + (state.rightController.connected ? 1 : 0)
+            return (connected: count > 0, count: count)
+        }
+        telemetryManager.start()
         DispatchQueue.main.async {
             Self.showMainWindow()
         }
@@ -86,6 +94,7 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        telemetryManager.stop()
         nativeEngine?.stop()
         runtimeManager?.stop()
         inputGateway?.stop()
@@ -155,6 +164,7 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         let root = RootView()
             .environmentObject(AppState.shared)
             .environmentObject(updateManager)
+            .environmentObject(telemetryManager)
             .frame(minWidth: 980, minHeight: 650)
         let hostingController = NSHostingController(rootView: root)
         let window = NSWindow(contentViewController: hostingController)

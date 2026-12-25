@@ -1,0 +1,17 @@
+# Merge this block into /etc/caddy/Caddyfile AFTER:
+# 1. Tencent Lighthouse firewall allows inbound TCP 80 and 443.
+# 2. DNSPod adds A record: joyharness-stats.anhelab.top -> 43.142.94.77
+#
+# Then run: sudo systemctl reload caddy
+# Note: Caddy automatically provisions and renews the Let's Encrypt TLS cert.
+
+joyharness-stats.anhelab.top {
+	# Disable access logs so client IP addresses are never written to disk.
+	log {
+		output discard
+	}
+	encode gzip
+	reverse_proxy 127.0.0.1:8788 {
+		header_up X-Forwarded-For {remote_host}
+	}
+}

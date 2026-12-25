@@ -14,6 +14,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var state: AppState
     @EnvironmentObject private var updater: UpdateManager
+    @EnvironmentObject private var telemetry: TelemetryManager
 
     @ViewBuilder
     private var accessibilityAction: some View {
@@ -222,6 +223,19 @@ struct SettingsView: View {
                                         .labelsHidden()
                                         .accessibilityIdentifier("auto-update-toggle")
                                 }
+                            )
+                        )
+                        Divider().padding(.leading, 47).padding(.vertical, 12)
+                        InfoRow(
+                            symbol: "chart.bar",
+                            title: String(localized: "发送匿名使用统计"),
+                            detail: String(localized: "每天最多一次：随机安装 ID、版本、系统、芯片架构、语言及是否连上手柄。不含按键、语音、文字或个人信息。"),
+                            tint: .secondary,
+                            trailing: AnyView(
+                                Toggle("", isOn: $telemetry.enabled)
+                                    .toggleStyle(.switch)
+                                    .labelsHidden()
+                                    .accessibilityIdentifier("telemetry-toggle")
                             )
                         )
                     }

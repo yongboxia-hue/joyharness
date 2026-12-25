@@ -355,6 +355,8 @@ cat > "$APP_PATH/Contents/Info.plist" <<PLIST
   <true/>
   <key>SUScheduledCheckInterval</key>
   <integer>86400</integer>
+  <key>JoyHarnessTelemetryURL</key>
+  <string>https://joyharness-stats.anhelab.top/v1/heartbeat</string>
   <key>JoyHarnessRuntimeExecutable</key>
   <string>$JOYHARNESS_RUNTIME_TEMPLATE</string>
   <key>JoyHarnessIPCPath</key>
