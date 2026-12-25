@@ -474,6 +474,19 @@ final class JoyConDeviceProcessor {
         _ = sendSubcommand(JoyConProtocol.subcmdEnableVibration, payload: [0x00], now: now, quiet: true)
     }
 
+    /// Force-silence the motor regardless of tracked `vibrationEnabled` state.
+    /// Used by the menu-bar emergency stop action when a third-party controller
+    /// is stuck vibrating (e.g. due to concurrent Chromium HID access, JH-07).
+    func silenceVibration(now: TimeInterval) {
+        buzzStopAt = nil
+        vibrationEnabled = false
+        if sendReport(JoyConProtocol.buildRumbleReport(counter: nextCounter(), rumble: JoyConProtocol.neutralRumble)) {
+            lastHostWriteAt = now
+        }
+        _ = sendSubcommand(JoyConProtocol.subcmdEnableVibration, payload: [0x00], now: now)
+        log("Joy-Con (\(side.rawValue)) vibration silenced (0x10 neutral + 0x48 [0x00])")
+    }
+
     private func disableIMUIfNeeded(now: TimeInterval? = nil) {
         guard imuEnabled else { return }
         imuEnabled = false
@@ -735,6 +748,7 @@ final class NativeJoyConHIDManager {
         let bridge: HIDInputCallbackBridge
         var generation: UInt64
         var isDetached = false
+        var seized = false
 
         init(side: JoyConProtocol.Side, device: IOHIDDevice, bridge: HIDInputCallbackBridge, generation: UInt64) {
             self.side = side
@@ -763,6 +777,7 @@ final class NativeJoyConHIDManager {
     private let settingsLock = NSLock()
     private var settings: NativeHIDSettings
     private var pendingBuzz: [JoyConProtocol.Side: Bool] = [:]
+    private var pendingSilence = false
 
     private let lifecycleLock = NSLock()
     private var thread: Thread?
@@ -822,6 +837,16 @@ final class NativeJoyConHIDManager {
             sides.append(side.rawValue)
         }
         return sides
+    }
+
+    /// Emergency stop-vibration request for all connected controllers (JH-07).
+    /// Drops any queued buzz requests and forces 0x10 neutral + 0x48 [0x00].
+    func requestSilenceVibration() {
+        settingsLock.lock()
+        pendingBuzz.removeAll()
+        pendingSilence = true
+        settingsLock.unlock()
+        wakeRunLoop()
     }
 
     func start() {
@@ -1007,6 +1032,25 @@ final class NativeJoyConHIDManager {
             guard let self, let slot, !slot.isDetached else { return }
             self.onInputReport(slot: slot, reportID: reportID, ptr: ptr, length: length)
         }
+        // Detect any concurrent HID clients (e.g. Chromium/Electron/Steam)
+        // before attempting exclusive seize so we can diagnose JH-07 contention.
+        let otherClients = Self.otherHIDClients(for: device)
+        if !otherClients.isEmpty {
+            log("[WARN] Raw Joy-Con (\(side.rawValue)) also opened by: \(otherClients.joined(separator: ", "))")
+        }
+        // Attempt exclusive seize to prevent Chromium/Electron Gamepad fetchers
+        // from entering a 3.0s 0x01 retry loop on third-party Joy-Cons (JH-07).
+        let seizeResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
+        if seizeResult == kIOReturnSuccess {
+            slot.seized = true
+            log("Raw Joy-Con (\(side.rawValue)) opened exclusively (kIOHIDOptionsTypeSeizeDevice)")
+        } else {
+            log(String(format: "[WARN] Raw Joy-Con (%@) exclusive seize failed (0x%08X); falling back to shared open", side.rawValue, seizeResult))
+            let sharedResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            if sharedResult != kIOReturnSuccess {
+                log(String(format: "[WARN] Raw Joy-Con (%@) shared open returned 0x%08X", side.rawValue, sharedResult))
+            }
+        }
         activeSlots[side] = slot
 
         let mapper = (side == .left) ? leftMapper : rightMapper
@@ -1067,6 +1111,55 @@ final class NativeJoyConHIDManager {
             nil,
             slot.bridge.opaqueContext
         )
+        if slot.seized {
+            slot.seized = false
+            _ = IOHIDDeviceClose(slot.device, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+    }
+
+    /// Enumerate other processes holding an `IOHIDLibUserClient` on the same
+    /// `IOHIDUserDevice` / `IOHIDDevice` (excluding WindowServer and our own PID).
+    static func otherHIDClients(for device: IOHIDDevice) -> [String] {
+        let selfPID = Int32(getpid())
+        let service = IOHIDDeviceGetService(device)
+        guard service != 0 else { return [] }
+
+        var entriesToScan: [io_registry_entry_t] = [service]
+        var parent: io_registry_entry_t = 0
+        if IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) == KERN_SUCCESS, parent != 0 {
+            entriesToScan.append(parent)
+        }
+        defer {
+            if parent != 0 { IOObjectRelease(parent) }
+        }
+
+        var results: [String] = []
+        var seen = Set<String>()
+        for target in entriesToScan {
+            var iterator: io_iterator_t = 0
+            guard IORegistryEntryGetChildIterator(target, kIOServicePlane, &iterator) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iterator) }
+            while case let entry = IOIteratorNext(iterator), entry != 0 {
+                defer { IOObjectRelease(entry) }
+                guard let cfProp = IORegistryEntryCreateCFProperty(
+                    entry,
+                    "IOUserClientCreator" as CFString,
+                    kCFAllocatorDefault,
+                    0
+                )?.takeRetainedValue(),
+                      let creator = cfProp as? String else {
+                    continue
+                }
+                if creator.contains("WindowServer") { continue }
+                if creator.hasPrefix("pid \(selfPID),") { continue }
+                if seen.insert(creator).inserted {
+                    results.append(creator)
+                }
+            }
+        }
+        return results
     }
 
     private func detachSlotOnHIDThread(side: JoyConProtocol.Side, isSleep: Bool, externalDisconnect: Bool = false) {
@@ -1122,12 +1215,20 @@ final class NativeJoyConHIDManager {
 
     private func drainPendingBuzzesOnHIDThread() {
         settingsLock.lock()
-        guard !pendingBuzz.isEmpty else { settingsLock.unlock(); return }
-        let queued = pendingBuzz
+        let shouldSilence = pendingSilence
+        pendingSilence = false
+        let queued = shouldSilence ? [:] : pendingBuzz
         pendingBuzz.removeAll()
         settingsLock.unlock()
 
         let now = ProcessInfo.processInfo.systemUptime
+        if shouldSilence {
+            for side in activeSlots.keys {
+                processors[side]?.silenceVibration(now: now)
+            }
+            return
+        }
+        guard !queued.isEmpty else { return }
         for (side, isLong) in queued {
             guard activeSlots[side] != nil else { continue }
             processors[side]?.triggerBuzz(long: isLong, now: now)

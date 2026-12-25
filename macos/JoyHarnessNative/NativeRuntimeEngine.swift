@@ -498,6 +498,14 @@ final class NativeRuntimeEngine {
         _ = hid?.requestBuzzConnected(long: long)
     }
 
+    func silenceVibration() {
+        stateLock.lock()
+        let hid = hidManager
+        stateLock.unlock()
+        hid?.requestSilenceVibration()
+        logger.log("Requested silence vibration on connected controllers")
+    }
+
     func releaseAllKeys() {
         stateLock.lock()
         let left = leftMapper

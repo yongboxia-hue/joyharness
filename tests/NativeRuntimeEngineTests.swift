@@ -153,6 +153,7 @@ enum NativeRuntimeEngineTests {
         try testDeviceProcessorDisconnectNeverMisfiresAndSleepsCleanly(shippedConfig)
         try testCallbackBridgeSafetyAndLateReports(shippedConfig)
         try testInputFocusCandidateSelection()
+        try testSilenceVibration(shippedConfig)
         try testLogWriterRotation()
         try runPerformanceBenchmark(shippedConfig)
 
@@ -1301,6 +1302,43 @@ enum NativeRuntimeEngineTests {
         )
         try assertTrue(idx5 == 0, "onboarding practice text area was wrongly rejected")
         print("  ok   JH-02 InputFocus Electron/Antigravity candidate ranking & search-box guard")
+    }
+
+    static func testSilenceVibration(_ config: [String: Any]) throws {
+        var sentReports: [[UInt8]] = []
+        let cg = NoopCGEventEmitter()
+        let out = InProcessKeyOutput(emitter: cg, synchronous: true)
+        let mapper = NativeKeyMapper(side: .right, config: config, output: out, keyRepeatProvider: { (0.375, 0.09) })
+        let proc = JoyConDeviceProcessor(
+            side: .right,
+            mapper: mapper,
+            sendReport: { bytes in
+                sentReports.append(bytes)
+                return true
+            },
+            onInput: { _, _ in },
+            onStateChange: { _ in },
+            log: { _ in }
+        )
+        proc.handleAttached(now: 1.0)
+        // Start a buzz, then force silence (JH-07 emergency stop).
+        proc.triggerBuzz(long: true, now: 2.0)
+        sentReports.removeAll()
+        proc.silenceVibration(now: 2.05)
+
+        try assertTrue(sentReports.count == 2, "silenceVibration must emit 0x10 neutral + 0x48 [0x00], got \(sentReports.count)")
+        let rumble = sentReports[0]
+        try assertTrue(rumble[0] == 0x10 && Array(rumble[2..<10]) == JoyConProtocol.neutralRumble,
+                       "first report must be neutral 0x10 rumble, got \(rumble)")
+        let disable = sentReports[1]
+        try assertTrue(disable[0] == 0x01 && disable[10] == JoyConProtocol.subcmdEnableVibration && disable[11] == 0x00,
+                       "second report must be 0x48 [0x00], got \(disable)")
+
+        // Calling silenceVibration again even when already disabled must still force both packets.
+        sentReports.removeAll()
+        proc.silenceVibration(now: 3.0)
+        try assertTrue(sentReports.count == 2, "repeated silenceVibration must force-send both packets")
+        print("  ok   silenceVibration emits 0x10 neutral + 0x48 [0x00] (JH-07)")
     }
 
     static func testLogWriterRotation() throws {

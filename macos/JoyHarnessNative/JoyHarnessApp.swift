@@ -139,6 +139,10 @@ final class JoyHarnessAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         current?.inputGateway?.releaseAllHeldKeysAsync()
     }
 
+    static func silenceVibration() {
+        current?.nativeEngine?.silenceVibration()
+    }
+
     private static func shouldUseInProcessNativeEngine() -> Bool {
         let env = ProcessInfo.processInfo.environment
         if env["JOYHARNESS_USE_PYTHON_RUNTIME"] == "1" { return false }

@@ -400,3 +400,4 @@
 "没有找到默认邮件应用，已把反馈邮箱 %@ 复制到剪贴板。" = "No default mail app found. Copied %@ to your clipboard.";
 "发送匿名使用统计" = "Send anonymous usage stats";
 "每天最多一次：随机安装 ID、版本、系统、芯片架构、语言及是否连上手柄。不含按键、语音、文字或个人信息。" = "At most once a day: random install ID, version, macOS version, CPU arch, language, and whether a Joy-Con is connected. No keystrokes, audio, dictated text, or personal info.";
+"停止震动" = "Stop Vibration";

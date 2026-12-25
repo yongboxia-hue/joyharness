@@ -108,6 +108,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(actionItem(String(localized: "打开主窗口"), #selector(openMainWindow)))
         menu.addItem(actionItem(String(localized: "重新找一次手柄"), #selector(refreshStatus)))
         menu.addItem(actionItem(String(localized: "释放所有按键"), #selector(releaseAllKeys)))
+        menu.addItem(actionItem(String(localized: "停止震动"), #selector(silenceVibration)))
         menu.addItem(.separator())
         menu.addItem(actionItem(String(localized: "关于 JoyHarness"), #selector(openAbout)))
         menu.addItem(actionItem(String(localized: "退出 JoyHarness"), #selector(quitApp)))
@@ -156,5 +157,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func openBluetooth() { state.openBluetoothSettings() }
     @objc private func refreshStatus() { state.refreshStatus() }
     @objc private func releaseAllKeys() { JoyHarnessAppDelegate.releaseAllStuckKeys() }
+    @objc private func silenceVibration() { JoyHarnessAppDelegate.silenceVibration() }
     @objc private func quitApp() { NSApp.terminate(nil) }
 }
