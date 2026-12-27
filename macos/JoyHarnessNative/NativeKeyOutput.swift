@@ -315,6 +315,20 @@ final class InProcessKeyOutput: NativeKeyDispatching {
 
     // MARK: - Key Queue Internals
 
+    private func activeModifierFlagsLocked(including extraKey: String? = nil, excluding excludedKey: String? = nil) -> CGEventFlags {
+        var flags = CGEventFlags()
+        for (heldKey, count) in heldCounts where count > 0 {
+            if let excludedKey, heldKey == excludedKey { continue }
+            if let flag = KeyboardKeyCatalog.modifierFlag(for: heldKey) {
+                flags.insert(flag)
+            }
+        }
+        if let extraKey, let flag = KeyboardKeyCatalog.modifierFlag(for: extraKey) {
+            flags.insert(flag)
+        }
+        return flags
+    }
+
     private func pressOnKeyQueue(_ key: String) throws {
         lock.lock()
         let current = heldCounts[key] ?? 0
@@ -323,9 +337,10 @@ final class InProcessKeyOutput: NativeKeyDispatching {
             lock.unlock()
             return
         }
+        let flags = activeModifierFlagsLocked(including: key)
         lock.unlock()
 
-        try emitter.setKey(key, down: true)
+        try emitter.setKey(key, down: true, adding: flags)
         lock.lock()
         heldCounts[key] = (heldCounts[key] ?? 0) + 1
         lock.unlock()
@@ -343,9 +358,10 @@ final class InProcessKeyOutput: NativeKeyDispatching {
             lock.unlock()
             return
         }
+        let flags = activeModifierFlagsLocked(excluding: key)
         lock.unlock()
 
-        try emitter.setKey(key, down: false)
+        try emitter.setKey(key, down: false, adding: flags)
         lock.lock()
         if let updated = heldCounts[key] {
             if updated <= 1 { heldCounts.removeValue(forKey: key) }
@@ -357,16 +373,17 @@ final class InProcessKeyOutput: NativeKeyDispatching {
     private func tapOnKeyQueue(_ key: String, durationUs: useconds_t) throws {
         lock.lock()
         let wasHeld = (heldCounts[key] ?? 0) > 0
+        let heldFlags = activeModifierFlagsLocked()
         lock.unlock()
         do {
-            if wasHeld { try emitter.setKey(key, down: false) }
-            try emitter.setKey(key, down: true)
+            if wasHeld { try emitter.setKey(key, down: false, adding: heldFlags) }
+            try emitter.setKey(key, down: true, adding: heldFlags)
             if durationUs > 0 { usleep(durationUs) }
-            try emitter.setKey(key, down: false)
-            if wasHeld { try emitter.setKey(key, down: true) }
+            try emitter.setKey(key, down: false, adding: heldFlags)
+            if wasHeld { try emitter.setKey(key, down: true, adding: heldFlags) }
         } catch {
-            try? emitter.setKey(key, down: false)
-            if wasHeld { try? emitter.setKey(key, down: true) }
+            try? emitter.setKey(key, down: false, adding: heldFlags)
+            if wasHeld { try? emitter.setKey(key, down: true, adding: heldFlags) }
             throw error
         }
     }

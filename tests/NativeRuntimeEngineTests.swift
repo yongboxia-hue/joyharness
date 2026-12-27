@@ -153,6 +153,7 @@ enum NativeRuntimeEngineTests {
         try testDeviceProcessorDisconnectNeverMisfiresAndSleepsCleanly(shippedConfig)
         try testCallbackBridgeSafetyAndLateReports(shippedConfig)
         try testInputFocusCandidateSelection()
+        try testAppSwitchExplicitModifierFlags(shippedConfig)
         try testSilenceVibration(shippedConfig)
         try testLogWriterRotation()
         try runPerformanceBenchmark(shippedConfig)
@@ -1302,6 +1303,65 @@ enum NativeRuntimeEngineTests {
         )
         try assertTrue(idx5 == 0, "onboarding practice text area was wrongly rejected")
         print("  ok   JH-02 InputFocus Electron/Antigravity candidate ranking & search-box guard")
+    }
+
+    static func testAppSwitchExplicitModifierFlags(_ config: [String: Any]) throws {
+        final class FlagRecordingEmitter: KeyboardEventEmitting {
+            struct Event { let key: String; let down: Bool; let flags: CGEventFlags }
+            var events: [Event] = []
+            func setKey(_ key: String, down: Bool) throws {
+                events.append(Event(key: key, down: down, flags: []))
+            }
+            func setKey(_ key: String, down: Bool, adding flags: CGEventFlags) throws {
+                events.append(Event(key: key, down: down, flags: flags))
+            }
+            func typeText(_ text: String) throws {}
+        }
+
+        let emitter = FlagRecordingEmitter()
+        let out = InProcessKeyOutput(emitter: emitter, synchronous: true)
+        var now: TimeInterval = 1.0
+        var customConfig = config
+        customConfig["app_switch_mode_timeout"] = 3.0
+        let mapper = NativeKeyMapper(
+            side: .right,
+            config: customConfig,
+            output: out,
+            clock: { now },
+            sleepMicros: { _ in },
+            keyRepeatProvider: { (0.375, 0.09) }
+        )
+        // Enter app_switch_mode via long press Y on shipped mapping.
+        try mapper.buttonDown("Y")
+        now += 0.45
+        try mapper.poll()
+
+        let tabEvents = emitter.events.filter { $0.key == "tab" }
+        try assertTrue(tabEvents.count == 2, "expected tab down+up on app_switch_mode entry, got \(tabEvents.count)")
+        for ev in tabEvents {
+            try assertTrue(ev.flags.contains(.maskCommand), "entry tab event must carry .maskCommand (JH-06), got \(ev.flags.rawValue)")
+        }
+
+        // Reverse step via stick left should carry both Command and Shift.
+        emitter.events.removeAll()
+        try mapper.stickDirection("left")
+        let revTabs = emitter.events.filter { $0.key == "tab" }
+        try assertTrue(revTabs.count == 2, "expected reverse tab down+up")
+        for ev in revTabs {
+            try assertTrue(ev.flags.contains(.maskCommand) && ev.flags.contains(.maskShift),
+                           "reverse app switch tab must carry Cmd+Shift (JH-06), got \(ev.flags.rawValue)")
+        }
+
+        // Release Y, then advance past app_switch_mode_timeout so cmd is released.
+        try mapper.buttonUp("Y")
+        now += 3.2
+        try mapper.poll()
+        emitter.events.removeAll()
+        try out.tap("tab", durationMs: 1)
+        let plainTabs = emitter.events.filter { $0.key == "tab" }
+        try assertTrue(plainTabs.count == 2 && plainTabs.allSatisfy { !$0.flags.contains(.maskCommand) },
+                       "plain tab after exiting app_switch_mode must not carry .maskCommand")
+        print("  ok   JH-06 app_switch_mode explicit Cmd / Cmd+Shift CGEvent flags")
     }
 
     static func testSilenceVibration(_ config: [String: Any]) throws {

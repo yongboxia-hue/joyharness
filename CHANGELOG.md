@@ -2,6 +2,12 @@
 
 本文件记录对使用者可见的变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.4] — 2026-12-27
+
+### 修复
+
+- **修复长按 `Y` 键偶发唤不起应用切换（JH-06，P1）。** `CoreGraphicsKeyboardEmitter` 改用共享 `CGEventSource(.hidSystemState)`；`InProcessKeyOutput` 的 `press` / `release` / `tap` 现按当前活跃修饰键显式传入 `CGEventFlags`（与 `comboOnKeyQueue` 一致），确保 `app_switch_mode` 入口的 `Tab` 稳定携带 `Command`、反向切窗的 `Tab` 稳定携带 `Command+Shift`，同时将进入切换器的 settle 等待从 `20ms` 放宽至 `35ms`，消除高负载或 Electron 页面聚焦时退化为页内 `Tab` 跳焦点的问题
+
 ## [0.3.3] — 2026-12-25
 
 ### 修复

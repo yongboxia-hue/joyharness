@@ -676,7 +676,7 @@ final class NativeKeyMapper {
         try output.press("cmd")
         appSwitchCmdHeld = true
         do {
-            sleepMicros(20_000)
+            sleepMicros(35_000)
             try output.tap("tab", durationMs: 20)
         } catch {
             appSwitchCmdHeld = false

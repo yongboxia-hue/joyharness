@@ -48,13 +48,17 @@ extension KeyboardKeyCatalog {
 }
 
 final class CoreGraphicsKeyboardEmitter: KeyboardEventEmitting {
+    /// Shared event source so sequential modifier-down -> key-tap -> modifier-up
+    /// streams (e.g. `app_switch_mode` Cmd+Tab) stay coherent inside WindowServer (JH-06).
+    private let eventSource = CGEventSource(stateID: .hidSystemState)
+
     func setKey(_ key: String, down: Bool) throws {
         try setKey(key, down: down, adding: [])
     }
 
     func setKey(_ key: String, down: Bool, adding flags: CGEventFlags) throws {
         guard let keyCode = Self.keyCode(for: key) else { throw InputGatewayError.unsupportedKey(key) }
-        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down) else {
+        guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: down) else {
             throw InputGatewayError.eventCreationFailed
         }
         // REVERTED: an earlier pass here set event.flags = [] on every
